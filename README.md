@@ -105,7 +105,7 @@ bit_depth = 24           # 8 | 16 | 24 | 32
 sample_rate = 48000
 channels = 2
 length = 0               # seconds, 0 = unlimited
-output_dir = "~/recordings"
+output_dir = "."          # current directory (default)
 device = ""              # name or index, "" = system default
 monitor_device = ""
 ```

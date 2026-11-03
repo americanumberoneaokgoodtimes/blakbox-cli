@@ -123,7 +123,7 @@ def enable_windows_ansi():
 SUPPORTED_FORMATS = ['wav', 'mp3', 'flac', 'ogg']
 DEFAULT_SIZE_LIMIT = 4000000000
 DEFAULT_MAX_RECORDINGS = 4
-DEFAULT_BIT_DEPTH = 16
+DEFAULT_BIT_DEPTH = 24
 DEFAULT_BIT_RATE = 320
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
@@ -538,6 +538,17 @@ def parse_args():
                     pass
 
         if dev_info is not None:
+            # If bit_depth is 0, take from device default
+            if args.bit_depth == 0:
+                # Default to 24-bit for professional field recording
+                args.bit_depth = 24
+            # If sample_rate is 0, take from device default
+            if args.sample_rate == 0:
+                args.sample_rate = int(dev_info.get('default_samplerate', 48000))
+            # If channels is 0, take from device's max_input_channels (capped at 2 for stereos)
+            if args.channels == 0:
+                args.channels = min(dev_info.get('max_input_channels', 2), 2)
+
             if dev_info['max_input_channels'] < args.channels:
                 args.channels = max(1, dev_info['max_input_channels'])
                 print(f'Notice: adjusted channels to {args.channels} for "{dev_info["name"]}"', file=sys.stderr)
