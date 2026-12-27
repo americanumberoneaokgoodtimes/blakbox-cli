@@ -848,7 +848,7 @@ def _render_settings_menu(settings, show_cursor=False):
         print(f'  {ANSI["yellow"]}[{i+1}]{ANSI["reset"]} {ANSI["white"]}{label}{ANSI["reset"]}: '
               f'{ANSI["cyan"]}{current}{ANSI["reset"]}  {ANSI["dim"]}({help_text}){ANSI["reset"]}')
     print()
-    print(f'  {ANSI["dim"]}Enter number to edit, [S]ave to config, [Enter] to cancel{ANSI["reset"]}')
+    print(f'  {ANSI["dim"]}Enter # to edit, [S]ave to config, [Enter] apply & return{ANSI["reset"]}')
 
 
 def _save_settings_changes(changes):
@@ -939,7 +939,7 @@ def prompt_settings(args):
 
         if not resp or resp in ('c', 'cancel'):
             print(f'{ANSI["hide_cursor"]}', end='')
-            return None
+            return changes or None
 
         if resp in ('s', 'save'):
             _save_settings_changes(changes)
@@ -1541,17 +1541,17 @@ def _build_hud_lines(S, args, cur_file, cur_size, size_lim, elapsed, total_shown
         lines.append(f'  {ANSI["red"]}! {S.error_msg}{ANSI["reset"]}')
         lines.append('')
     lines += [
-        f'  {ANSI["green"]}[Q]{ANSI["reset"]}uit'
+        f'  {ANSI["dim"]}Session:{ANSI["reset"]} {ANSI["dim"]}[P]{ANSI["reset"]}ause'
         f'  {ANSI["cyan"]}[N]{ANSI["reset"]}ew'
-        f'  {ANSI["yellow"]}[+]{ANSI["reset"]}/{ANSI["yellow"]}[-]{ANSI["reset"]}Gain'
-        f'  {ANSI["dim"]}[0]{ANSI["reset"]}Reset'
+        f'  {ANSI["blue"]}[R]{ANSI["reset"]}ename'
+        f'  {ANSI["green"]}[Q]{ANSI["reset"]}uit',
+        f'  {ANSI["dim"]}Audio:{ANSI["reset"]}   {ANSI["yellow"]}[+]/[-]{ANSI["reset"]} Gain'
+        f'  {ANSI["dim"]}[0]{ANSI["reset"]} Reset'
         f'  {ANSI["magenta"]}[A]{ANSI["reset"]}uto'
-        f'  {ANSI["blue"]}[R]{ANSI["reset"]}ename',
-        f'  {ANSI["cyan"]}[D]{ANSI["reset"]}evice'
-        f'  {ANSI["yellow"]}[M]{ANSI["reset"]}onitor'
-        f'  {ANSI["dim"]}[P]{ANSI["reset"]}ause/Resume'
-        f'  {ANSI["dim"]}[B]{ANSI["reset"]}lank(boss)'
-        f'  {ANSI["blue"]}[S]{ANSI["reset"]}ettings',
+        f'  {ANSI["yellow"]}[M]{ANSI["reset"]}onitor',
+        f'  {ANSI["dim"]}System:{ANSI["reset"]}  {ANSI["cyan"]}[D]{ANSI["reset"]}evice'
+        f'  {ANSI["blue"]}[S]{ANSI["reset"]}ettings'
+        f'  {ANSI["dim"]}[Shift+B]{ANSI["reset"]} Boss',
     ]
     return lines
 
