@@ -81,6 +81,8 @@ def run_session(td, fmt, bd, ch, events):
         length = 0
         file_format = fmt
         device = 0
+        auto_gain_target = -40.0
+        auto_gain_deadband = 2.0
 
     stream_a = FakeStream(feed, extra_on_drain=1000)
     stream_b = FakeStream(feed)
@@ -220,6 +222,8 @@ class TestPauseAndQuitFlush(unittest.TestCase):
                 length = 0
                 file_format = 'wav'
                 device = 0
+                auto_gain_target = -40.0
+                auto_gain_deadband = 2.0
 
             stream = FakeStream(feed, extra_on_drain=700)
             n = {'c': 0}

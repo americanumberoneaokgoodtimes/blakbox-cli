@@ -17,6 +17,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import audio_recorder as ar
 
 
+def _touch_file(directory, name):
+    """Create an empty file in *directory* and return its path."""
+    path = os.path.join(directory, name)
+    open(path, 'wb').close()
+    return path
+
+
 class TestNextFilename(unittest.TestCase):
     """BUG-01: next_filename must never collide with an existing file after cleanup."""
 
@@ -28,9 +35,7 @@ class TestNextFilename(unittest.TestCase):
         shutil.rmtree(self.td, ignore_errors=True)
 
     def _touch(self, name):
-        path = os.path.join(self.td, name)
-        open(path, 'wb').close()
-        return path
+        return _touch_file(self.td, name)
 
     def test_first_file(self):
         path = ar.next_filename('rec', 'wav', self.td)
@@ -95,9 +100,7 @@ class TestCleanupOldest(unittest.TestCase):
         shutil.rmtree(self.td, ignore_errors=True)
 
     def _touch(self, name):
-        path = os.path.join(self.td, name)
-        open(path, 'wb').close()
-        return path
+        return _touch_file(self.td, name)
 
     def test_removes_oldest_when_at_limit(self):
         for i in range(1, 5):
@@ -530,9 +533,10 @@ class TestDeviceCommandLineAndResolution(unittest.TestCase):
                 return mock_devices[int(device)]
             return mock_devices
 
-        test_argv = ['audio_recorder.py', '--device', '1', '-o', 'test']
+        test_argv = ['audio_recorder.py', '--device', '1', '-o', 'test', '--output-dir', '.']
         with patch('sys.argv', test_argv), patch('sounddevice.query_devices', side_effect=mock_query), \
-             patch('sounddevice.check_input_settings'):
+             patch('sounddevice.check_input_settings'), \
+             patch('audio_recorder.load_config', return_value={}):
             args = ar.parse_args()
             self.assertEqual(args.device, 1)
 
@@ -569,6 +573,8 @@ class TestDrawStartupInteractiveFallback(unittest.TestCase):
             output_dir = '.'
             output = 'test'
             device = 99
+            auto_gain_target = -40.0
+            auto_gain_deadband = 2.0
 
         with patch('audio_recorder.test_audio_device', side_effect=[(False, 'Error querying device -1'), (True, None), (True, None)]), \
              patch('audio_recorder.prompt_select_device', return_value=1) as mock_prompt, \
@@ -591,6 +597,8 @@ class TestDrawStartupInteractiveFallback(unittest.TestCase):
             output_dir = '.'
             output = 'test'
             device = -1
+            auto_gain_target = -40.0
+            auto_gain_deadband = 2.0
 
         with patch('audio_recorder.test_audio_device', return_value=(False, 'Error querying device -1')), \
              patch('audio_recorder.prompt_select_device', return_value=None), \
@@ -955,6 +963,8 @@ class TestFfmpegCrashRecovery(unittest.TestCase):
                 length = 2
                 file_format = 'mp3'
                 device = None
+                auto_gain_target = -40.0
+                auto_gain_deadband = 2.0
 
             # Mock proc where first write succeeds, second write throws BrokenPipeError, then restarted proc succeeds
             mock_proc1 = MagicMock()
@@ -1255,7 +1265,7 @@ class TestRemediationFixes(unittest.TestCase):
         shutil.rmtree(self.td, ignore_errors=True)
 
     def _touch(self, name):
-        open(os.path.join(self.td, name), 'wb').close()
+        return _touch_file(self.td, name)
 
     def test_cleanup_ignores_unrelated_and_non_numeric_files(self):
         for n in ('rec_0001.wav', 'rec_0002.wav', 'rec_backup.wav', 'rec_old_0001.wav'):
@@ -1392,6 +1402,8 @@ class TestRemediationFixes(unittest.TestCase):
             length = 5
             file_format = 'wav'
             device = None
+            auto_gain_target = -40.0
+            auto_gain_deadband = 2.0
 
         stream = MagicMock()
         stream.read.return_value = (np.zeros((100, 1), dtype=np.int16), False)
@@ -1520,6 +1532,8 @@ class TestDeviceSwitchFinalizesFile(unittest.TestCase):
                 length = 3
                 file_format = 'wav'
                 device = 0
+                auto_gain_target = -40.0
+                auto_gain_deadband = 2.0
 
             old = MagicMock()
             old.read.return_value = (np.ones((100, 1), dtype=np.int16), False)

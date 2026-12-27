@@ -128,6 +128,8 @@ DEFAULT_BIT_RATE = 320
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_CHANNELS = 2
 DEFAULT_LENGTH = 999999
+DEFAULT_AUTO_GAIN_TARGET = -40.0   # center target level in dBFS
+DEFAULT_AUTO_GAIN_DEADBAND = 2.0   # deadband width in dB (±N around target)
 CHUNK_DURATION = 0.5
 WAV_HEADER_BYTES = 44
 # The RIFF/WAVE container stores sizes as 32-bit values; leave headroom for one chunk.
@@ -309,6 +311,206 @@ def parse_size_str(val):
     return int(val)
 
 
+def _apply_config_and_validate(args, cli_provided):
+    """Merge config defaults, sanitize values, and persist CLI-provided overrides."""
+    config = load_config()
+    defaults = {
+        'file_format': 'wav',
+        'size': DEFAULT_SIZE_LIMIT,
+        'max_recordings': DEFAULT_MAX_RECORDINGS,
+        'bit_rate': DEFAULT_BIT_RATE,
+        'bit_depth': DEFAULT_BIT_DEPTH,
+        'sample_rate': DEFAULT_SAMPLE_RATE,
+        'channels': DEFAULT_CHANNELS,
+        'length': DEFAULT_LENGTH,
+        'auto_gain_target': DEFAULT_AUTO_GAIN_TARGET,
+        'auto_gain_deadband': DEFAULT_AUTO_GAIN_DEADBAND,
+        'output_dir': '.',
+        'device': None,
+        'monitor_device': None,
+    }
+    config_key_map = {
+        'file_format': 'format',
+        'max_recordings': 'max_recordings',
+        'bit_rate': 'bit_rate',
+        'bit_depth': 'bit_depth',
+        'sample_rate': 'sample_rate',
+        'auto_gain_target': 'auto_gain_target',
+        'auto_gain_deadband': 'auto_gain_deadband',
+        'output_dir': 'output_dir',
+        'monitor_device': 'monitor_device',
+    }
+    for key, default_val in defaults.items():
+        if not hasattr(args, key):
+            config_key = config_key_map.get(key, key)
+            if config_key in config:
+                val = config[config_key]
+                if config_key in ('device', 'monitor_device') and val == '':
+                    val = None
+                setattr(args, key, val)
+            else:
+                setattr(args, key, default_val)
+
+    # Strict configuration schema validation and sanitization
+    if args.file_format not in SUPPORTED_FORMATS:
+        print(f'{ANSI["yellow"]}Warning: unsupported format "{args.file_format}", defaulting to "wav"{ANSI["reset"]}', file=sys.stderr)
+        args.file_format = 'wav'
+
+    try:
+        args.bit_depth = int(args.bit_depth)
+        if args.bit_depth not in (8, 16, 24, 32):
+            print(f'{ANSI["yellow"]}Warning: invalid bit depth {args.bit_depth}, defaulting to 16{ANSI["reset"]}', file=sys.stderr)
+            args.bit_depth = 16
+    except (ValueError, TypeError):
+        args.bit_depth = 16
+
+    for attr, fallback, label in (
+        ('sample_rate', 48000, 'sample rate'),
+        ('channels', 2, 'channels'),
+        ('bit_rate', 320, 'bit rate'),
+        ('max_recordings', 4, 'max_recordings'),
+    ):
+        try:
+            val = int(getattr(args, attr))
+            if val <= 0:
+                print(f'{ANSI["yellow"]}Warning: invalid {label} {val}, defaulting to {fallback}{ANSI["reset"]}', file=sys.stderr)
+                val = fallback
+            setattr(args, attr, val)
+        except (ValueError, TypeError):
+            setattr(args, attr, fallback)
+
+    try:
+        args.size = parse_size_str(args.size)
+        if args.size <= 0:
+            args.size = DEFAULT_SIZE_LIMIT
+    except (ValueError, TypeError):
+        args.size = DEFAULT_SIZE_LIMIT
+
+    try:
+        args.length = int(args.length)
+        if args.length < 0:
+            args.length = 0
+    except (ValueError, TypeError):
+        args.length = DEFAULT_LENGTH
+
+    try:
+        args.auto_gain_target = float(args.auto_gain_target)
+        if not -80.0 <= args.auto_gain_target <= 0.0:
+            print(f'{ANSI["yellow"]}Warning: auto_gain_target must be between -80 and 0 dBFS, defaulting to {DEFAULT_AUTO_GAIN_TARGET}{ANSI["reset"]}', file=sys.stderr)
+            args.auto_gain_target = DEFAULT_AUTO_GAIN_TARGET
+    except (ValueError, TypeError):
+        args.auto_gain_target = DEFAULT_AUTO_GAIN_TARGET
+
+    try:
+        args.auto_gain_deadband = float(args.auto_gain_deadband)
+        if not 0.5 <= args.auto_gain_deadband <= 20.0:
+            print(f'{ANSI["yellow"]}Warning: auto_gain_deadband must be between 0.5 and 20 dB, defaulting to {DEFAULT_AUTO_GAIN_DEADBAND}{ANSI["reset"]}', file=sys.stderr)
+            args.auto_gain_deadband = DEFAULT_AUTO_GAIN_DEADBAND
+    except (ValueError, TypeError):
+        args.auto_gain_deadband = DEFAULT_AUTO_GAIN_DEADBAND
+
+    # Save CLI-provided args to config (they become new defaults)
+    if cli_provided:
+        config_to_save = {}
+        save_key_map = {
+            'file_format': 'format',
+            'max_recordings': 'max_recordings',
+            'bit_rate': 'bit_rate',
+            'bit_depth': 'bit_depth',
+            'sample_rate': 'sample_rate',
+            'channels': 'channels',
+            'length': 'length',
+            'auto_gain_target': 'auto_gain_target',
+            'auto_gain_deadband': 'auto_gain_deadband',
+            'output_dir': 'output_dir',
+            'device': 'device',
+            'monitor_device': 'monitor_device',
+        }
+        for cli_key, config_key in save_key_map.items():
+            if cli_key in cli_provided and hasattr(args, cli_key):
+                val = getattr(args, cli_key)
+                if cli_key in ('device', 'monitor_device') and val is None:
+                    val = ''
+                config_to_save[config_key] = val
+        if config_to_save:
+            existing_config = load_config()
+            existing_config.update(config_to_save)
+            save_config(existing_config)
+
+
+def _print_input_devices_and_exit():
+    """Print available audio input devices and exit."""
+    print(f'{ANSI["bold"]}Available audio input devices:{ANSI["reset"]}')
+    def_in = -1
+    try:
+        def_in = sd.default.device[0]
+    except Exception:
+        pass
+    for i, dev in enumerate(sd.query_devices()):
+        if dev['max_input_channels'] > 0:
+            marker = f'{ANSI["green"]}*{ANSI["reset"]}' if i == def_in else ' '
+            print(f'  {marker} [{i}] {dev["name"]}'
+                  f' ({dev["max_input_channels"]} ch, {int(dev["default_samplerate"])} Hz){_hostapi_tag(dev)}')
+    sys.exit(0)
+
+
+def _resolve_input_device_settings(args):
+    """Resolve input device index/name and adapt zero/unsupported audio parameters."""
+    if args.device is None:
+        try:
+            def_in = sd.default.device[0]
+            if def_in == -1:
+                for i, d in enumerate(sd.query_devices()):
+                    if d['max_input_channels'] > 0:
+                        args.device = i
+                        break
+        except Exception:
+            pass
+
+    if args.device is None:
+        return
+
+    if isinstance(args.device, str):
+        try:
+            args.device = int(args.device)
+        except (ValueError, TypeError):
+            pass
+
+    dev_info = None
+    try:
+        dev_info = sd.query_devices(args.device, 'input')
+    except Exception:
+        if isinstance(args.device, str):
+            try:
+                for i, d in enumerate(sd.query_devices()):
+                    if d['max_input_channels'] > 0 and args.device.lower() in d['name'].lower():
+                        args.device = i
+                        dev_info = d
+                        break
+            except Exception:
+                pass
+
+    if dev_info is None:
+        return
+
+    if args.bit_depth == 0:
+        args.bit_depth = 24
+    if args.sample_rate == 0:
+        args.sample_rate = int(dev_info.get('default_samplerate', 48000))
+    if args.channels == 0:
+        args.channels = min(dev_info.get('max_input_channels', 2), 2)
+
+    if dev_info['max_input_channels'] < args.channels:
+        args.channels = max(1, dev_info['max_input_channels'])
+        print(f'Notice: adjusted channels to {args.channels} for "{dev_info["name"]}"', file=sys.stderr)
+    default_sr = int(dev_info.get('default_samplerate', args.sample_rate))
+    if args.sample_rate != default_sr:
+        try:
+            sd.check_input_settings(device=args.device, channels=args.channels, samplerate=args.sample_rate)
+        except Exception:
+            args.sample_rate = default_sr
+
+
 def parse_args():
     class CF(argparse.RawDescriptionHelpFormatter):
         C = ANSI
@@ -363,201 +565,22 @@ def parse_args():
                         help='Audio input device name or index (default: system default)')
     parser.add_argument('--monitor-device', default=argparse.SUPPRESS,
                         help='Audio output device name or index for monitoring (default: system default output)')
+    parser.add_argument('--auto-gain-target', type=float, default=argparse.SUPPRESS,
+                        help='Auto-gain target level in dBFS (default: -40.0)')
+    parser.add_argument('--auto-gain-deadband', type=float, default=argparse.SUPPRESS,
+                        help='Auto-gain deadband width in dB (default: 2.0)')
     parser.add_argument('--list-devices', '--list-device', action='store_true', dest='list_devices',
                         help='List available audio input devices and exit')
     args = parser.parse_args()
 
     # Track which args were explicitly provided via CLI (before config/defaults)
     cli_provided = set(vars(args).keys())
-
-    # Apply config file, then hardcoded defaults for any missing values
-    config = load_config()
-    defaults = {
-        'file_format': 'wav',
-        'size': DEFAULT_SIZE_LIMIT,
-        'max_recordings': DEFAULT_MAX_RECORDINGS,
-        'bit_rate': DEFAULT_BIT_RATE,
-        'bit_depth': DEFAULT_BIT_DEPTH,
-        'sample_rate': DEFAULT_SAMPLE_RATE,
-        'channels': DEFAULT_CHANNELS,
-        'length': DEFAULT_LENGTH,
-        'output_dir': '.',
-        'device': None,
-        'monitor_device': None,
-    }
-    for key, default_val in defaults.items():
-        if not hasattr(args, key):
-            # Not provided via CLI; check config file
-            config_key = {
-                'file_format': 'format',
-                'max_recordings': 'max_recordings',
-                'bit_rate': 'bit_rate',
-                'bit_depth': 'bit_depth',
-                'sample_rate': 'sample_rate',
-                'output_dir': 'output_dir',
-                'monitor_device': 'monitor_device',
-            }.get(key, key)
-            if config_key in config:
-                val = config[config_key]
-                if config_key in ('device', 'monitor_device') and val == '':
-                    val = None
-                setattr(args, key, val)
-            else:
-                setattr(args, key, default_val)
-
-    # Strict configuration schema validation and sanitization
-    if args.file_format not in SUPPORTED_FORMATS:
-        print(f'{ANSI["yellow"]}Warning: unsupported format "{args.file_format}", defaulting to "wav"{ANSI["reset"]}', file=sys.stderr)
-        args.file_format = 'wav'
-
-    try:
-        args.bit_depth = int(args.bit_depth)
-        if args.bit_depth not in (8, 16, 24, 32):
-            print(f'{ANSI["yellow"]}Warning: invalid bit depth {args.bit_depth}, defaulting to 16{ANSI["reset"]}', file=sys.stderr)
-            args.bit_depth = 16
-    except (ValueError, TypeError):
-        args.bit_depth = 16
-
-    try:
-        args.sample_rate = int(args.sample_rate)
-        if args.sample_rate <= 0:
-            print(f'{ANSI["yellow"]}Warning: invalid sample rate {args.sample_rate}, defaulting to 48000{ANSI["reset"]}', file=sys.stderr)
-            args.sample_rate = 48000
-    except (ValueError, TypeError):
-        args.sample_rate = 48000
-
-    try:
-        args.channels = int(args.channels)
-        if args.channels <= 0:
-            print(f'{ANSI["yellow"]}Warning: invalid channels {args.channels}, defaulting to 2{ANSI["reset"]}', file=sys.stderr)
-            args.channels = 2
-    except (ValueError, TypeError):
-        args.channels = 2
-
-    try:
-        args.bit_rate = int(args.bit_rate)
-        if args.bit_rate <= 0:
-            print(f'{ANSI["yellow"]}Warning: invalid bit rate {args.bit_rate}, defaulting to 320{ANSI["reset"]}', file=sys.stderr)
-            args.bit_rate = 320
-    except (ValueError, TypeError):
-        args.bit_rate = 320
-
-    try:
-        args.max_recordings = int(args.max_recordings)
-        if args.max_recordings <= 0:
-            print(f'{ANSI["yellow"]}Warning: invalid max_recordings {args.max_recordings}, defaulting to 4{ANSI["reset"]}', file=sys.stderr)
-            args.max_recordings = 4
-    except (ValueError, TypeError):
-        args.max_recordings = 4
-
-    try:
-        args.size = parse_size_str(args.size)
-        if args.size <= 0:
-            args.size = DEFAULT_SIZE_LIMIT
-    except (ValueError, TypeError):
-        args.size = DEFAULT_SIZE_LIMIT
-
-    try:
-        args.length = int(args.length)
-        if args.length < 0:
-            args.length = 0
-    except (ValueError, TypeError):
-        args.length = DEFAULT_LENGTH
-
-    # Save CLI-provided args to config (they become new defaults)
-    if cli_provided:
-        config_to_save = {}
-        key_map = {
-            'file_format': 'format',
-            'max_recordings': 'max_recordings',
-            'bit_rate': 'bit_rate',
-            'bit_depth': 'bit_depth',
-            'sample_rate': 'sample_rate',
-            'channels': 'channels',
-            'length': 'length',
-            'output_dir': 'output_dir',
-            'device': 'device',
-            'monitor_device': 'monitor_device',
-        }
-        for cli_key, config_key in key_map.items():
-            if cli_key in cli_provided and hasattr(args, cli_key):
-                val = getattr(args, cli_key)
-                if cli_key in ('device', 'monitor_device') and val is None:
-                    val = ''
-                config_to_save[config_key] = val
-        if config_to_save:
-            # Merge with existing config
-            existing_config = load_config()
-            existing_config.update(config_to_save)
-            save_config(existing_config)
+    _apply_config_and_validate(args, cli_provided)
 
     if args.list_devices:
-        print(f'{ANSI["bold"]}Available audio input devices:{ANSI["reset"]}')
-        def_in = -1
-        try:
-            def_in = sd.default.device[0]
-        except Exception:
-            pass
-        for i, dev in enumerate(sd.query_devices()):
-            if dev['max_input_channels'] > 0:
-                marker = f'{ANSI["green"]}*{ANSI["reset"]}' if i == def_in else ' '
-                print(f'  {marker} [{i}] {dev["name"]}'
-                      f' ({dev["max_input_channels"]} ch, {int(dev["default_samplerate"])} Hz){_hostapi_tag(dev)}')
-        sys.exit(0)
+        _print_input_devices_and_exit()
 
-    if args.device is None:
-        try:
-            def_in = sd.default.device[0]
-            if def_in == -1:
-                for i, d in enumerate(sd.query_devices()):
-                    if d['max_input_channels'] > 0:
-                        args.device = i
-                        break
-        except Exception:
-            pass
-
-    if args.device is not None:
-        if isinstance(args.device, str):
-            try:
-                args.device = int(args.device)
-            except (ValueError, TypeError):
-                pass
-
-        dev_info = None
-        try:
-            dev_info = sd.query_devices(args.device, 'input')
-        except Exception:
-            if isinstance(args.device, str):
-                try:
-                    for i, d in enumerate(sd.query_devices()):
-                        if d['max_input_channels'] > 0 and args.device.lower() in d['name'].lower():
-                            args.device = i
-                            dev_info = d
-                            break
-                except Exception:
-                    pass
-
-        if dev_info is not None:
-            # If bit_depth is 0, take from device default
-            if args.bit_depth == 0:
-                # Default to 24-bit for professional field recording
-                args.bit_depth = 24
-            # If sample_rate is 0, take from device default
-            if args.sample_rate == 0:
-                args.sample_rate = int(dev_info.get('default_samplerate', 48000))
-            # If channels is 0, take from device's max_input_channels (capped at 2 for stereos)
-            if args.channels == 0:
-                args.channels = min(dev_info.get('max_input_channels', 2), 2)
-
-            if dev_info['max_input_channels'] < args.channels:
-                args.channels = max(1, dev_info['max_input_channels'])
-                print(f'Notice: adjusted channels to {args.channels} for "{dev_info["name"]}"', file=sys.stderr)
-            default_sr = int(dev_info.get('default_samplerate', args.sample_rate))
-            if args.sample_rate != default_sr:
-                try:
-                    sd.check_input_settings(device=args.device, channels=args.channels, samplerate=args.sample_rate)
-                except Exception:
-                    args.sample_rate = default_sr
+    _resolve_input_device_settings(args)
 
     if args.output is None:
         args.output = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
@@ -681,89 +704,105 @@ def prompt_rename(cur_file):
     return new_base
 
 
-def prompt_select_device(current_device=None):
-    """Prompt the user to select an input device from available input devices.
-    Returns:
-        int: Selected device index
-        None: Cancelled (keep current device)
-        -1: Invalid input
-    """
-    print(f'{ANSI["show_cursor"]}', end='')
-    print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
-    print(f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}')
-    print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}INPUT DEVICE LIST'
-          f'{ANSI["reset"]}{" " * 33}{ANSI["cyan"]}|{ANSI["reset"]}')
-    print(f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}')
-    print()
+def _prompt_select_audio_device(
+    current_device,
+    *,
+    title,
+    empty_label,
+    channel_key,
+    default_idx_pos,
+    cancel_val,
+    empty_returns_default=False,
+    allow_cancel_c=False,
+):
+    """Shared paginated interactive device selector for input and output devices."""
+    def _print_header(page_tag=''):
+        print(f'{ANSI["show_cursor"]}', end='')
+        print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
+        print(f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}')
+        pad = max(0, 52 - 2 - len(title) - len(page_tag))
+        print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}{title}{page_tag}'
+              f'{ANSI["reset"]}{" " * pad}{ANSI["cyan"]}|{ANSI["reset"]}')
+        print(f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}')
+        print()
 
-    input_devices = []
+    _print_header()
+    devices = []
     try:
         all_devs = sd.query_devices()
         for i, dev in enumerate(all_devs):
-            if dev['max_input_channels'] > 0:
-                input_devices.append((i, dev))
+            if dev[channel_key] > 0:
+                devices.append((i, dev))
     except Exception as exc:
         print(f'  {ANSI["red"]}Error querying devices: {exc}{ANSI["reset"]}')
         _readline_echo('  Press Enter to continue: ')
         print(f'{ANSI["hide_cursor"]}', end='')
-        return None
+        return cancel_val
 
-    if not input_devices:
-        print(f'  {ANSI["red"]}No input devices found.{ANSI["reset"]}')
+    if not devices:
+        print(f'  {ANSI["red"]}No {empty_label} devices found.{ANSI["reset"]}')
         _readline_echo('  Press Enter to continue: ')
         print(f'{ANSI["hide_cursor"]}', end='')
-        return None
+        return cancel_val
 
-    # Determine currently active device index
     curr_idx = None
     if current_device is not None:
         try:
             curr_idx = int(current_device)
         except (ValueError, TypeError):
-            for i, dev in input_devices:
+            for i, dev in devices:
                 if str(current_device).lower() in dev['name'].lower():
                     curr_idx = i
                     break
     if curr_idx is None:
         try:
-            curr_idx = sd.default.device[0]
+            curr_idx = sd.default.device[default_idx_pos]
         except Exception:
             curr_idx = None
 
+    valid_indices = {i for i, _ in devices}
+    if empty_returns_default and (curr_idx is None or curr_idx not in valid_indices):
+        curr_idx = devices[0][0]
+
     PAGE_SIZE = 10
-    total_devs = len(input_devices)
+    total_devs = len(devices)
     total_pages = (total_devs + PAGE_SIZE - 1) // PAGE_SIZE
     page = 0
-    valid_indices = {i for i, _ in input_devices}
 
     while True:
-        print(f'{ANSI["show_cursor"]}', end='')
-        print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
-        print(f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}')
         page_tag = f' [Page {page + 1}/{total_pages}]' if total_pages > 1 else ''
-        pad = max(0, 52 - 19 - len(page_tag))
-        print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}INPUT DEVICE LIST{page_tag}'
-              f'{ANSI["reset"]}{" " * pad}{ANSI["cyan"]}|{ANSI["reset"]}')
-        print(f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}')
-        print()
+        _print_header(page_tag)
 
         start_i = page * PAGE_SIZE
         end_i = min(total_devs, start_i + PAGE_SIZE)
-        print(f'  {ANSI["bold"]}Available audio input devices:{ANSI["reset"]}')
-        for idx, dev in input_devices[start_i:end_i]:
+        print(f'  {ANSI["bold"]}Available audio {empty_label} devices:{ANSI["reset"]}')
+        for idx, dev in devices[start_i:end_i]:
             marker = f'{ANSI["green"]}*{ANSI["reset"]}' if idx == curr_idx else ' '
             print(f'  {marker} [{idx}] {dev["name"]}'
-                  f' ({dev["max_input_channels"]} ch, {int(dev["default_samplerate"])} Hz){_hostapi_tag(dev)}')
+                  f' ({dev[channel_key]} ch, {int(dev["default_samplerate"])} Hz){_hostapi_tag(dev)}')
         print()
-        prompt_txt = f'  Select device number [Enter to cancel]: {ANSI["cyan"]}'
-        if total_pages > 1:
-            prompt_txt = f'  Select #, [N]ext/[P]rev page, or Enter to cancel: {ANSI["cyan"]}'
+
+        if empty_returns_default:
+            prompt_txt = (
+                f'  Select #, [N]ext/[P]rev page, Enter for default, "c" to cancel: {ANSI["cyan"]}'
+                if total_pages > 1 else
+                f'  Select output device number [Enter for default, "c" to cancel]: {ANSI["cyan"]}'
+            )
+        else:
+            prompt_txt = (
+                f'  Select #, [N]ext/[P]rev page, or Enter to cancel: {ANSI["cyan"]}'
+                if total_pages > 1 else
+                f'  Select device number [Enter to cancel]: {ANSI["cyan"]}'
+            )
+
         resp = _readline_echo(prompt_txt)
         print(f'{ANSI["reset"]}', end='')
         print(f'{ANSI["hide_cursor"]}', end='')
         resp = resp.strip()
+        if allow_cancel_c and resp.lower() in ('c', 'cancel'):
+            return cancel_val
         if not resp:
-            return None
+            return curr_idx if empty_returns_default else cancel_val
         if total_pages > 1 and resp.lower() in ('n', 'next'):
             page = (page + 1) % total_pages
             continue
@@ -772,14 +811,27 @@ def prompt_select_device(current_device=None):
             continue
         try:
             chosen = int(resp)
-            if chosen in valid_indices:
-                return chosen
-            return -1
+            return chosen if chosen in valid_indices else -1
         except ValueError:
-            matches = [i for i, dev in input_devices if resp.lower() in dev['name'].lower()]
-            if len(matches) == 1:
-                return matches[0]
-            return -1
+            matches = [i for i, dev in devices if resp.lower() in dev['name'].lower()]
+            return matches[0] if len(matches) == 1 else -1
+
+
+def prompt_select_device(current_device=None):
+    """Prompt the user to select an input device from available input devices.
+    Returns:
+        int: Selected device index
+        None: Cancelled (keep current device)
+        -1: Invalid input
+    """
+    return _prompt_select_audio_device(
+        current_device,
+        title='INPUT DEVICE LIST',
+        empty_label='input',
+        channel_key='max_input_channels',
+        default_idx_pos=0,
+        cancel_val=None,
+    )
 
 
 def prompt_monitor_warning():
@@ -807,103 +859,149 @@ def prompt_select_output_device(current_output_device=None):
         False: Cancelled (do not enable monitoring)
         -1: Invalid input
     """
+    return _prompt_select_audio_device(
+        current_output_device,
+        title='OUTPUT DEVICE LIST (MONITOR)',
+        empty_label='output',
+        channel_key='max_output_channels',
+        default_idx_pos=1,
+        cancel_val=False,
+        empty_returns_default=True,
+        allow_cancel_c=True,
+    )
+
+
+def prompt_settings(args):
+    """Interactive settings menu for runtime-configurable options.
+    Returns dict of changed settings, or None if cancelled."""
     print(f'{ANSI["show_cursor"]}', end='')
     print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
     print(f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}')
-    print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}OUTPUT DEVICE LIST (MONITOR)'
-          f'{ANSI["reset"]}{" " * 22}{ANSI["cyan"]}|{ANSI["reset"]}')
+    print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}SETTINGS'
+          f'{ANSI["reset"]}{" " * 42}{ANSI["cyan"]}|{ANSI["reset"]}')
     print(f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}')
     print()
 
-    output_devices = []
-    try:
-        all_devs = sd.query_devices()
-        for i, dev in enumerate(all_devs):
-            if dev['max_output_channels'] > 0:
-                output_devices.append((i, dev))
-    except Exception as exc:
-        print(f'  {ANSI["red"]}Error querying devices: {exc}{ANSI["reset"]}')
-        _readline_echo('  Press Enter to continue: ')
-        print(f'{ANSI["hide_cursor"]}', end='')
-        return False
+    # Settings that can be changed at runtime
+    settings = [
+        ('auto_gain_target', 'Auto-gain target (dBFS)', args.auto_gain_target,
+         'Target level for auto-gain. Range: -80 to 0', -80.0, 0.0),
+        ('auto_gain_deadband', 'Auto-gain deadband (dB)', args.auto_gain_deadband,
+         'Deadband width around target. Range: 0.5 to 20', 0.5, 20.0),
+        ('bit_rate', 'Bit rate (kbps)', args.bit_rate,
+         'Compressed formats only. Applies to next file. Range: 32-500', 32, 500),
+        ('size', 'Max file size', fmt_size(args.size),
+         'Applies to next file. e.g. 500MB, 2GB, 1GiB. Range: >0', None, None),
+        ('max_recordings', 'Max files to keep', args.max_recordings,
+         'Applies immediately. Range: 1-100', 1, 100),
+    ]
 
-    if not output_devices:
-        print(f'  {ANSI["red"]}No output devices found.{ANSI["reset"]}')
-        _readline_echo('  Press Enter to continue: ')
-        print(f'{ANSI["hide_cursor"]}', end='')
-        return False
+    for i, (key, label, current, help_text, min_val, max_val) in enumerate(settings):
+        print(f'  {ANSI["yellow"]}[{i+1}]{ANSI["reset"]} {ANSI["white"]}{label}{ANSI["reset"]}: '
+              f'{ANSI["cyan"]}{current}{ANSI["reset"]}  {ANSI["dim"]}({help_text}){ANSI["reset"]}')
 
-    curr_idx = None
-    if current_output_device is not None:
-        try:
-            curr_idx = int(current_output_device)
-        except (ValueError, TypeError):
-            for idx, dev in output_devices:
-                if str(current_output_device).lower() in dev['name'].lower():
-                    curr_idx = idx
-                    break
-    if curr_idx is None:
-        try:
-            curr_idx = sd.default.device[1]
-        except Exception:
-            curr_idx = None
+    print()
+    print(f'  {ANSI["dim"]}Enter number to edit, [S]ave to config, [Enter] to cancel{ANSI["reset"]}')
 
-    valid_indices = {i for i, _ in output_devices}
-    if curr_idx is None or curr_idx not in valid_indices:
-        if output_devices:
-            curr_idx = output_devices[0][0]
-
-    PAGE_SIZE = 10
-    total_devs = len(output_devices)
-    total_pages = (total_devs + PAGE_SIZE - 1) // PAGE_SIZE
-    page = 0
-
+    changes = {}
     while True:
-        print(f'{ANSI["show_cursor"]}', end='')
+        resp = _readline_echo(f'  Choice: {ANSI["cyan"]}')
+        print(f'{ANSI["reset"]}', end='')
+        resp = resp.strip().lower()
+
+        if not resp or resp in ('c', 'cancel'):
+            print(f'{ANSI["hide_cursor"]}', end='')
+            return None
+
+        if resp in ('s', 'save'):
+            if changes:
+                # Save to config file
+                config_to_save = {}
+                key_map = {
+                    'auto_gain_target': 'auto_gain_target',
+                    'auto_gain_deadband': 'auto_gain_deadband',
+                    'bit_rate': 'bit_rate',
+                    'size': 'size',
+                    'max_recordings': 'max_recordings',
+                }
+                for k, v in changes.items():
+                    if k in key_map:
+                        config_to_save[key_map[k]] = v
+                if config_to_save:
+                    existing_config = load_config()
+                    existing_config.update(config_to_save)
+                    save_config(existing_config)
+                    print(f'  {ANSI["green"]}Settings saved to config file.{ANSI["reset"]}')
+                    time.sleep(0.5)
+            print(f'{ANSI["hide_cursor"]}', end='')
+            return changes
+
+        try:
+            idx = int(resp) - 1
+            if 0 <= idx < len(settings):
+                key, label, current, help_text, min_val, max_val = settings[idx]
+                if key == 'size':
+                    # Special handling for size with units
+                    val_str = _readline_echo(f'  New {label} [{current}]: {ANSI["cyan"]}')
+                    print(f'{ANSI["reset"]}', end='')
+                    val_str = val_str.strip()
+                    if val_str:
+                        try:
+                            new_val = parse_size_str(val_str)
+                            if new_val > 0:
+                                changes[key] = new_val
+                                # Update args for immediate display
+                                if key == 'size':
+                                    args.size = new_val
+                                settings[idx] = (key, label, fmt_size(new_val), help_text, min_val, max_val)
+                                print(f'  {ANSI["green"]}Updated.{ANSI["reset"]}')
+                            else:
+                                print(f'  {ANSI["red"]}Value must be > 0.{ANSI["reset"]}')
+                        except Exception:
+                            print(f'  {ANSI["red"]}Invalid size format. Use e.g. 500MB, 2GB, 1GiB.{ANSI["reset"]}')
+                else:
+                    val_str = _readline_echo(f'  New {label} [{current}]: {ANSI["cyan"]}')
+                    print(f'{ANSI["reset"]}', end='')
+                    val_str = val_str.strip()
+                    if val_str:
+                        try:
+                            if key in ('auto_gain_target', 'auto_gain_deadband', 'bit_rate'):
+                                new_val = float(val_str) if key in ('auto_gain_target', 'auto_gain_deadband') else int(val_str)
+                            else:
+                                new_val = int(val_str)
+
+                            # Validate range
+                            if min_val is not None and new_val < min_val:
+                                print(f'  {ANSI["red"]}Value must be >= {min_val}.{ANSI["reset"]}')
+                                continue
+                            if max_val is not None and new_val > max_val:
+                                print(f'  {ANSI["red"]}Value must be <= {max_val}.{ANSI["reset"]}')
+                                continue
+
+                            changes[key] = new_val
+                            # Update args for immediate display
+                            setattr(args, key, new_val)
+                            settings[idx] = (key, label, str(new_val), help_text, min_val, max_val)
+                            print(f'  {ANSI["green"]}Updated.{ANSI["reset"]}')
+                        except ValueError:
+                            print(f'  {ANSI["red"]}Invalid number.{ANSI["reset"]}')
+            else:
+                print(f'  {ANSI["red"]}Invalid choice. Enter 1-{len(settings)}.{ANSI["reset"]}')
+        except ValueError:
+            print(f'  {ANSI["red"]}Invalid input.{ANSI["reset"]}')
+
+        # Redraw menu
         print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
         print(f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}')
-        page_tag = f' [Page {page + 1}/{total_pages}]' if total_pages > 1 else ''
-        pad = max(0, 52 - 30 - len(page_tag))
-        print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}OUTPUT DEVICE LIST (MONITOR){page_tag}'
-              f'{ANSI["reset"]}{" " * pad}{ANSI["cyan"]}|{ANSI["reset"]}')
+        print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}SETTINGS'
+              f'{ANSI["reset"]}{" " * 42}{ANSI["cyan"]}|{ANSI["reset"]}')
         print(f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}')
         print()
-
-        start_i = page * PAGE_SIZE
-        end_i = min(total_devs, start_i + PAGE_SIZE)
-        print(f'  {ANSI["bold"]}Available audio output devices:{ANSI["reset"]}')
-        for idx, dev in output_devices[start_i:end_i]:
-            marker = f'{ANSI["green"]}*{ANSI["reset"]}' if idx == curr_idx else ' '
-            print(f'  {marker} [{idx}] {dev["name"]}'
-                  f' ({dev["max_output_channels"]} ch, {int(dev["default_samplerate"])} Hz){_hostapi_tag(dev)}')
+        for i, (key, label, current, help_text, min_val, max_val) in enumerate(settings):
+            print(f'  {ANSI["yellow"]}[{i+1}]{ANSI["reset"]} {ANSI["white"]}{label}{ANSI["reset"]}: '
+                  f'{ANSI["cyan"]}{current}{ANSI["reset"]}  {ANSI["dim"]}({help_text}){ANSI["reset"]}')
         print()
-        prompt_txt = f'  Select output device number [Enter for default, "c" to cancel]: {ANSI["cyan"]}'
-        if total_pages > 1:
-            prompt_txt = f'  Select #, [N]ext/[P]rev page, Enter for default, "c" to cancel: {ANSI["cyan"]}'
-        resp = _readline_echo(prompt_txt)
-        print(f'{ANSI["reset"]}', end='')
-        print(f'{ANSI["hide_cursor"]}', end='')
-        resp = resp.strip()
-        if resp.lower() in ('c', 'cancel'):
-            return False
-        if total_pages > 1 and resp.lower() in ('n', 'next'):
-            page = (page + 1) % total_pages
-            continue
-        if total_pages > 1 and resp.lower() in ('p', 'prev', 'previous'):
-            page = (page - 1) % total_pages
-            continue
-        if not resp:
-            return curr_idx
-        try:
-            chosen = int(resp)
-            if chosen in valid_indices:
-                return chosen
-            return -1
-        except ValueError:
-            matches = [i for i, dev in output_devices if resp.lower() in dev['name'].lower()]
-            if len(matches) == 1:
-                return matches[0]
-            return -1
+        print(f'  {ANSI["dim"]}Enter number to edit, [S]ave to config, [Enter] to cancel{ANSI["reset"]}')
 
 
 class AudioOutputStream:
@@ -1515,6 +1613,7 @@ class UIState:
         self.drops = 0
         self.blank = False
         self.paused = False       # pause/resume state
+        self.show_settings = False  # settings menu flag
         self._error_msg = None
         self._error_time = 0.0
         self.error_msg = None     # transient error string shown in HUD
@@ -1546,7 +1645,7 @@ class UIState:
     def _handle_key(self, k):
         """Apply a single key press (str, already decoded)."""
         # Boss mode hides the UI, so ignore keys that would open a visible prompt.
-        if self.blank and k in ('r', 'R', 'd', 'D', 'm', 'M'):
+        if self.blank and k in ('r', 'R', 'd', 'D', 'm', 'M', 's', 'S'):
             return
         if k in ('q', 'Q'):
             self.running = False
@@ -1570,6 +1669,8 @@ class UIState:
             self.toggle_monitor = True
         elif k in ('p', 'P'):
             self.paused = not self.paused
+        elif k in ('s', 'S'):
+            self.show_settings = True
         elif k == 'B':
             self.blank = True        # Shift+B -> boss mode
         elif k == 'b':
@@ -1715,6 +1816,7 @@ def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None
         f'  {ANSI["yellow"]}[M]{ANSI["reset"]}onitor'
         f'  {ANSI["dim"]}[P]{ANSI["reset"]}ause/Resume'
         f'  {ANSI["dim"]}[B]{ANSI["reset"]}lank(boss)'
+        f'  {ANSI["blue"]}[S]{ANSI["reset"]}ettings'
        # f'{ANSI["cyan"]}{"-" * 54}{ANSI["reset"]}',
     ]
 
@@ -1723,39 +1825,43 @@ def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None
 
 
 def draw_startup(args):
-    print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
-    title = f'BLAKBOX AUDIO RECORDER  v{VERSION}'
-    pad = max(0, 50 - len(title))
-    lines = [
-        f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}',
-        f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}{title}{ANSI["reset"]}'
-        f'{" " * pad}{ANSI["cyan"]}|{ANSI["reset"]}',
-        f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}',
-        '',
-        f'  {ANSI["white"]}Format    {ANSI["reset"]}: {ANSI["yellow"]}{args.file_format.upper()}{ANSI["reset"]}',
-        f'  {ANSI["white"]}Size limit{ANSI["reset"]}: {fmt_size(args.size)} per file',
-        f'  {ANSI["white"]}Max files {ANSI["reset"]}: {args.max_recordings}',
-        f'  {ANSI["white"]}Bit depth {ANSI["reset"]}: {args.bit_depth}-bit',
-        f'  {ANSI["white"]}Bit rate  {ANSI["reset"]}: {args.bit_rate} kbps',
-        f'  {ANSI["white"]}Sample rate{ANSI["reset"]}: {args.sample_rate} Hz',
-        f'  {ANSI["white"]}Channels  {ANSI["reset"]}: {args.channels}',
-        f'  {ANSI["white"]}Duration  {ANSI["reset"]}: '
-        f'{"unlimited" if args.length <= 0 or args.length >= 999999 else str(args.length) + "s"}',
-        f'  {ANSI["white"]}Output dir{ANSI["reset"]}: {ANSI["cyan"]}{args.output_dir}{ANSI["reset"]}',
-        f'  {ANSI["white"]}Base name {ANSI["reset"]}: {ANSI["cyan"]}{args.output}{ANSI["reset"]}',
-    ]
-    if args.device is not None:
-        lines.append(
-            f'  {ANSI["white"]}Device    {ANSI["reset"]}: {ANSI["yellow"]}{args.device}{ANSI["reset"]}')
-    
-    # Pre-flight device test (FEAT-03)
-    lines.append('')
-    lines.append(f'  {ANSI["white"]}Testing audio device...{ANSI["reset"]}')
-    print('\n'.join(lines))
-    sys.stdout.flush()
-    
-    ok, err = test_audio_device(args)
-    if not ok:
+    while True:
+        print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
+        title = f'BLAKBOX AUDIO RECORDER  v{VERSION}'
+        pad = max(0, 50 - len(title))
+        lines = [
+            f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}',
+            f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}{title}{ANSI["reset"]}'
+            f'{" " * pad}{ANSI["cyan"]}|{ANSI["reset"]}',
+            f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}',
+            '',
+            f'  {ANSI["white"]}Format    {ANSI["reset"]}: {ANSI["yellow"]}{args.file_format.upper()}{ANSI["reset"]}',
+            f'  {ANSI["white"]}Size limit{ANSI["reset"]}: {fmt_size(args.size)} per file',
+            f'  {ANSI["white"]}Max files {ANSI["reset"]}: {args.max_recordings}',
+            f'  {ANSI["white"]}Bit depth {ANSI["reset"]}: {args.bit_depth}-bit',
+            f'  {ANSI["white"]}Bit rate  {ANSI["reset"]}: {args.bit_rate} kbps',
+            f'  {ANSI["white"]}Sample rate{ANSI["reset"]}: {args.sample_rate} Hz',
+            f'  {ANSI["white"]}Channels  {ANSI["reset"]}: {args.channels}',
+            f'  {ANSI["white"]}Duration  {ANSI["reset"]}: '
+            f'{"unlimited" if args.length <= 0 or args.length >= 999999 else str(args.length) + "s"}',
+            f'  {ANSI["white"]}Output dir{ANSI["reset"]}: {ANSI["cyan"]}{args.output_dir}{ANSI["reset"]}',
+            f'  {ANSI["white"]}Base name {ANSI["reset"]}: {ANSI["cyan"]}{args.output}{ANSI["reset"]}',
+            f'  {ANSI["white"]}Auto-gain target{ANSI["reset"]}: {ANSI["yellow"]}{args.auto_gain_target:.1f} dBFS{ANSI["reset"]}',
+            f'  {ANSI["white"]}Auto-gain deadband{ANSI["reset"]}: {ANSI["yellow"]}{args.auto_gain_deadband:.1f} dB{ANSI["reset"]}',
+        ]
+        if args.device is not None:
+            lines.append(
+                f'  {ANSI["white"]}Device    {ANSI["reset"]}: {ANSI["yellow"]}{args.device}{ANSI["reset"]}')
+
+        # Pre-flight device test (FEAT-03)
+        lines.append('')
+        lines.append(f'  {ANSI["white"]}Testing audio device...{ANSI["reset"]}')
+        print('\n'.join(lines))
+        sys.stdout.flush()
+
+        ok, err = test_audio_device(args)
+        if ok:
+            break
         print(f'{ANSI["yellow"]}  Device unreachable: {err}{ANSI["reset"]}')
         print(f'{ANSI["cyan"]}  Opening interactive device list...{ANSI["reset"]}')
         time.sleep(0.5)
@@ -1764,11 +1870,11 @@ def draw_startup(args):
             args.device = new_dev
             ok, err = test_audio_device(args)
             if ok:
-                return draw_startup(args)
-        if not ok:
-            print(f'{ANSI["red"]}  Device test failed: {err}{ANSI["reset"]}')
-            print(f'{ANSI["red"]}  Check device name/index with --list-devices{ANSI["reset"]}')
-            sys.exit(1)
+                continue
+        print(f'{ANSI["red"]}  Device test failed: {err}{ANSI["reset"]}')
+        print(f'{ANSI["red"]}  Check device name/index with --list-devices{ANSI["reset"]}')
+        sys.exit(1)
+
     print('\n'.join([
         f'  {ANSI["green"]}  Device OK{ANSI["reset"]}',
         '',
@@ -2032,374 +2138,390 @@ class CompressedSink(AudioSink):
         return st.total_bytes + cur_size
 
 
-def record_engine(args, sink):
-    """Unified audio recording event loop supporting all audio sinks."""
-    st = UIState()
-    st.monitor_device = getattr(args, 'monitor_device', None)
-    out_dir = args.output_dir
-    rotation_base = args.output
-    size_lim = args.size
-    max_r = args.max_recordings
-    bd = args.bit_depth
-    sr = args.sample_rate
-    ch = args.channels
-    md = args.length
-    fmt = sink.fmt
-    br = getattr(args, 'bit_rate', DEFAULT_BIT_RATE)
-    cur_file = None
-    args._orig_channels = ch
+class RecordingSession:
+    """Stateful controller for a single audio recording session."""
 
-    set_raw_terminal()
-    try:
-        # Run the pre-flight device test BEFORE touching the output directory, so a
-        # failed start can never delete existing recordings.
-        draw_startup(args)
-        sr = args.sample_rate
-        ch = args.channels
-        print(ANSI['hide_cursor'], end='')
+    def __init__(self, args, sink):
+        self.args = args
+        self.sink = sink
+        self.st = UIState()
+        self.st.monitor_device = getattr(args, 'monitor_device', None)
+        self.out_dir = args.output_dir
+        self.rotation_base = args.output
+        self.size_lim = args.size
+        self.max_r = args.max_recordings
+        self.bd = args.bit_depth
+        self.sr = args.sample_rate
+        self.ch = args.channels
+        self.md = args.length
+        self.fmt = sink.fmt
+        self.br = getattr(args, 'bit_rate', DEFAULT_BIT_RATE)
+        self.cur_file = None
+        args._orig_channels = self.ch
 
-        bs = int(sr * CHUNK_DURATION)
-        dt = get_audio_dtype(bd)
-        t0 = time.time()
-        paused_total = 0.0
-        pause_started = None
-        was_paused = False
-        chunks_in_file = 0
-        failure_times = []
-        stream = None
-        monitor_stream = None
-        monitor_channels = ch
-        monitor_params = None
-        prev_gain = st.gain
+        self.bs = 0
+        self.dt = None
+        self.t0 = 0.0
+        self.paused_total = 0.0
+        self.pause_started = None
+        self.was_paused = False
+        self.chunks_in_file = 0
+        self.failure_times = []
+        self.stream = None
+        self.monitor_stream = None
+        self.monitor_channels = self.ch
+        self.monitor_params = None
+        self.prev_gain = self.st.gain
 
-        def elapsed():
-            """Session time excluding paused intervals."""
-            now = time.time()
-            in_pause = (now - pause_started) if pause_started is not None else 0.0
-            return now - t0 - paused_total - in_pause
+    def elapsed(self):
+        """Session time excluding paused intervals."""
+        now = time.time()
+        in_pause = (now - self.pause_started) if self.pause_started is not None else 0.0
+        return now - self.t0 - self.paused_total - in_pause
 
-        def halt(msg):
-            st.fatal_msg = msg
-            st.error_msg = msg
-            st.running = False
+    def halt(self, msg):
+        self.st.fatal_msg = msg
+        self.st.error_msg = msg
+        self.st.running = False
 
-        def open_next_file(prune=True):
-            nonlocal cur_file, chunks_in_file
-            if prune:
-                cleanup_oldest(rotation_base, fmt, out_dir, max_r)
-            cur_file = next_filename(rotation_base, fmt, out_dir)
-            st.files_created.append(cur_file)
-            st.clipping = 0
-            st._drawn = False
-            chunks_in_file = 0
-            sink.open(cur_file, sr, ch, bd, br)
+    def open_next_file(self, prune=True):
+        if prune:
+            cleanup_oldest(self.rotation_base, self.fmt, self.out_dir, self.max_r)
+        self.cur_file = next_filename(self.rotation_base, self.fmt, self.out_dir)
+        self.st.files_created.append(self.cur_file)
+        self.st.clipping = 0
+        self.st._drawn = False
+        self.chunks_in_file = 0
+        self.sink.open(self.cur_file, self.sr, self.ch, self.bd, self.br)
 
-        def rotate(apply_args=False):
-            """Close the current file and open the next. False (and halt) on failure."""
-            nonlocal sr, ch, bd, bs, dt
+    def rotate(self, apply_args=False):
+        """Close the current file and open the next. False (and halt) on failure."""
+        try:
+            self.sink.on_rotate(self.st)
+            if apply_args:
+                self.ch = self.args.channels
+                self.sr = self.args.sample_rate
+                self.bd = self.args.bit_depth
+                self.bs = int(self.sr * CHUNK_DURATION)
+                self.dt = get_audio_dtype(self.bd)
+            self.open_next_file()
+            return True
+        except Exception as exc:
+            self.halt(f'Could not open new file: {exc}')
+            return False
+
+    def refresh_monitor(self):
+        """Reopen the monitor stream if the input format changed."""
+        if self.monitor_stream is None or self.monitor_params == (self.sr, self.ch):
+            return
+        try:
+            self.monitor_stream.stop()
+            self.monitor_stream.close()
+        except Exception:
+            pass
+        try:
+            self.monitor_stream, self.monitor_channels = open_monitor_stream(
+                self.sr, self.ch, self.dt, device=self.st.monitor_device)
+            self.monitor_params = (self.sr, self.ch)
+        except Exception as exc:
+            self.monitor_stream = None
+            self.st.monitor = False
+            self.monitor_params = None
+            self.st.error_msg = f'Monitor error: {exc}'
+
+    def write_chunk(self, data):
+        fb = self.sink.write(data, self.bd)
+        if isinstance(self.sink, WavSink):
+            self.st.total_bytes += fb
+        self.chunks_in_file += 1
+
+    def recover_from_sink_failure(self, exc, data):
+        """Handle a failed write. Returns True if recording can continue."""
+        if getattr(exc, 'errno', None) == errno.ENOSPC:
+            self.halt('Disk full - recording halted.')
+            return False
+        now = time.time()
+        self.failure_times[:] = [t for t in self.failure_times if now - t < SINK_FAILURE_WINDOW_S]
+        self.failure_times.append(now)
+        if len(self.failure_times) >= SINK_FAILURE_LIMIT:
+            self.halt(f'Output keeps failing, giving up: {exc}')
+            return False
+        self.st.error_msg = f'Output failed ({exc}); starting new file...'
+        wrote_data = self.chunks_in_file > 0
+        try:
+            self.sink.on_rotate(self.st)
+            if not wrote_data and self.cur_file and os.path.exists(self.cur_file) \
+                    and _get_file_size(self.cur_file) == 0:
+                try:
+                    os.remove(self.cur_file)
+                except OSError:
+                    pass
+            # Only prune old recordings if the failed file actually held audio;
+            # an immediately-failing sink must never push real files out.
+            self.open_next_file(prune=wrote_data)
+            self.write_chunk(data)
+        except Exception as exc2:
+            self.halt(f'Output restart failed: {exc2}')
+            return False
+        return True
+
+    def flush_old_stream(self, old_stream):
+        """Write what the old device still has queued into the current file."""
+        for chunk in old_stream.drain():
             try:
-                sink.on_rotate(st)
-                if apply_args:
-                    ch = args.channels
-                    sr = args.sample_rate
-                    bd = args.bit_depth
-                    bs = int(sr * CHUNK_DURATION)
-                    dt = get_audio_dtype(bd)
-                open_next_file()
-                return True
-            except Exception as exc:
-                halt(f'Could not open new file: {exc}')
+                chunk = apply_gain(chunk, self.st.gain, self.bd, prev_gain=self.prev_gain)
+                self.prev_gain = self.st.gain
+                self.write_chunk(chunk)
+            except Exception:
+                break
+
+    def do_rename(self):
+        self.st.rename = False
+        new_base = prompt_rename(self.cur_file)
+        self.st._drawn = False
+        if not new_base:
+            return True
+        ok, msg = validate_base_name(new_base)
+        if not ok:
+            self.st.error_msg = f'Invalid name: {msg}'
+            return True
+        self.rotation_base = new_base
+        return self.rotate()
+
+    def _sync_device_and_monitor(self, pause_new_stream=False):
+        old_stream = self.stream
+        self.stream = handle_device_switch(
+            self.st, self.args, self.stream, self.sr, self.ch, self.dt, self.bs,
+            before_switch=self.flush_old_stream)
+        if self.stream is None:
+            self.halt('Input device lost')
+            return False
+        if pause_new_stream and self.stream is not old_stream:
+            self.stream.pause()
+        self.monitor_stream, self.monitor_channels = handle_monitor_toggle(
+            self.st, self.monitor_stream, self.args.sample_rate, self.args.channels, self.dt)
+        if self.monitor_stream is None:
+            self.monitor_params = None
+        elif self.monitor_params is None:
+            self.monitor_params = (self.args.sample_rate, self.args.channels)
+        return True
+
+    def _handle_paused_tick(self, el):
+        if not self.was_paused:
+            self.stream.pause()
+            self.was_paused = True
+            self.pause_started = time.time()
+        self.st.read_key()
+        if not self._sync_device_and_monitor(pause_new_stream=True):
+            return False
+        if self.st.rename and not self.do_rename():
+            return False
+        if self.st.show_settings:
+            self.st.show_settings = False
+            if prompt_settings(self.args):
+                self.st.error_msg = 'Settings updated'
+            self.st._drawn = False
+        if self.st.new_file:
+            self.st.new_file = False
+            if not self.rotate(apply_args=True):
                 return False
+            self.refresh_monitor()
+        cur_actual = self.sink.get_current_size()
+        draw_hud(self.st, self.args, self.cur_file, cur_actual, self.size_lim, el,
+                 total_override=self.sink.get_total_bytes(self.st, cur_actual))
+        time.sleep(0.1)
+        return True
 
-        def refresh_monitor():
-            """Reopen the monitor stream if the input format changed."""
-            nonlocal monitor_stream, monitor_channels, monitor_params
-            if monitor_stream is None or monitor_params == (sr, ch):
-                return
+    def _apply_auto_gain_and_metrics(self, data):
+        if self.bd == 24 and data.dtype == np.int32 and len(data) > 0 and (np.min(data) < -8388608 or np.max(data) > 8388607):
+            data = (data >> 8).astype(np.int32)
+
+        raw_db = rms_db(data, self.bd)
+        ag_target = self.args.auto_gain_target
+        ag_deadband = self.args.auto_gain_deadband
+        ag_attack_thresh = ag_target + ag_deadband / 2.0
+        ag_release_thresh = ag_target - ag_deadband / 2.0
+        if self.st.auto_gain and raw_db > -65.0:
+            cur_gain_db = self.st.gain_db()
+            current_out_db = raw_db + cur_gain_db
+            speed = 2.0 if self.st.auto_gain == 2 else 1.0
+            if current_out_db > ag_attack_thresh:
+                excess = current_out_db - ag_attack_thresh
+                attack_step = min(6.0, max(0.5, excess * 0.35 * speed))
+                new_gain_db = max(-30.0, cur_gain_db - attack_step)
+                self.st.gain = 10.0 ** (new_gain_db / 20.0)
+            elif current_out_db < ag_release_thresh:
+                deficit = ag_release_thresh - current_out_db
+                release_step = min(2.5, max(0.2, deficit * 0.15 * speed))
+                new_gain_db = min(30.0, cur_gain_db + release_step)
+                self.st.gain = 10.0 ** (new_gain_db / 20.0)
+
+        applied_gain = self.st.gain
+        data = apply_gain(data, applied_gain, self.bd, prev_gain=self.prev_gain)
+        self.prev_gain = applied_gain
+
+        mx_val = (2 ** (self.bd - 1)) - 1
+        abs_data = (np.abs(data.astype(np.int64)) if len(data) > 0
+                    else np.zeros(1, dtype=np.int64))
+        peak = int(np.max(abs_data))
+        self.st.peak_db = 20.0 * np.log10(peak / mx_val) if peak > 0 else -100.0
+        clip_count = int(np.sum(abs_data >= mx_val * 0.999))
+        self.st.clipping += clip_count
+        if clip_count > 0 and self.st.auto_gain:
+            cur_gain_db = max(-30.0, self.st.gain_db() - 3.0)
+            self.st.gain = 10.0 ** (cur_gain_db / 20.0)
+        return data
+
+    def _write_to_monitor(self, data):
+        if not (self.st.monitor and self.monitor_stream is not None):
+            return
+        try:
+            write_monitor_audio(self.monitor_stream, self.monitor_channels, data, self.bd)
+        except Exception as exc:
+            self.st.error_msg = f'Monitor error: {exc}'
             try:
-                monitor_stream.stop()
-                monitor_stream.close()
+                self.monitor_stream.stop()
+                self.monitor_stream.close()
             except Exception:
                 pass
-            try:
-                monitor_stream, monitor_channels = open_monitor_stream(
-                    sr, ch, dt, device=st.monitor_device)
-                monitor_params = (sr, ch)
-            except Exception as exc:
-                monitor_stream = None
-                st.monitor = False
-                monitor_params = None
-                st.error_msg = f'Monitor error: {exc}'
+            self.monitor_stream = None
+            self.monitor_params = None
+            self.st.monitor = False
 
-        def write_chunk(data):
-            nonlocal chunks_in_file
-            fb = sink.write(data, bd)
-            if isinstance(sink, WavSink):
-                st.total_bytes += fb
-            chunks_in_file += 1
+    def _process_active_tick(self, el):
+        if self.was_paused:
+            self.stream.resume()
+            self.was_paused = False
+            self.paused_total += time.time() - self.pause_started
+            self.pause_started = None
 
-        def recover_from_sink_failure(exc, data):
-            """Handle a failed write. Returns True if recording can continue."""
-            nonlocal chunks_in_file
-            if getattr(exc, 'errno', None) == errno.ENOSPC:
-                halt('Disk full - recording halted.')
+        cur_actual = self.sink.get_current_size()
+        if cur_actual >= self.size_lim:
+            if not self.rotate():
                 return False
-            now = time.time()
-            failure_times[:] = [t for t in failure_times if now - t < SINK_FAILURE_WINDOW_S]
-            failure_times.append(now)
-            if len(failure_times) >= SINK_FAILURE_LIMIT:
-                halt(f'Output keeps failing, giving up: {exc}')
-                return False
-            st.error_msg = f'Output failed ({exc}); starting new file...'
-            wrote_data = chunks_in_file > 0
-            try:
-                sink.on_rotate(st)
-                if not wrote_data and cur_file and os.path.exists(cur_file) \
-                        and _get_file_size(cur_file) == 0:
-                    try:
-                        os.remove(cur_file)  # discard the empty failed file
-                    except OSError:
-                        pass
-                # Only prune old recordings if the failed file actually held audio;
-                # an immediately-failing sink must never push real files out.
-                open_next_file(prune=wrote_data)
-                write_chunk(data)  # re-send the chunk that failed
-            except Exception as exc2:
-                halt(f'Output restart failed: {exc2}')
-                return False
+            self.st.read_key()
+            draw_hud(self.st, self.args, self.cur_file, 0, self.size_lim, el,
+                     total_override=self.sink.get_total_bytes(self.st, 0))
             return True
 
-        def flush_old_stream(old_stream):
-            """Write what the old device still has queued into the current file.
+        data, ov = self.stream.read(self.bs)
+        if ov:
+            self.st.drops += 1
 
-            The file itself is closed (footer/trailer written) by the regular
-            new-file rotation that follows, after the new stream is already
-            capturing, so slow ffmpeg finalization never costs audio.
-            """
-            nonlocal prev_gain
-            for chunk in old_stream.drain():
-                try:
-                    chunk = apply_gain(chunk, st.gain, bd, prev_gain=prev_gain)
-                    prev_gain = st.gain
-                    write_chunk(chunk)
-                except Exception:
-                    break
+        data = self._apply_auto_gain_and_metrics(data)
+        self._write_to_monitor(data)
 
-        def do_rename():
-            nonlocal rotation_base
-            st.rename = False
-            new_base = prompt_rename(cur_file)
-            st._drawn = False
-            if not new_base:
-                return True
-            ok, msg = validate_base_name(new_base)
-            if not ok:
-                st.error_msg = f'Invalid name: {msg}'
-                return True
-            rotation_base = new_base
-            return rotate()
+        db = rms_db(data, self.bd)
+        self.st.current_db = db
+        self.st.levels.append(db)
+        if len(self.st.levels) > 40:
+            self.st.levels.pop(0)
 
         try:
+            self.write_chunk(data)
+            self.st.expire_error()
+        except (BrokenPipeError, OSError) as exc:
+            if not self.recover_from_sink_failure(exc, data):
+                return False
+
+        self.st.read_key()
+        if not self._sync_device_and_monitor(pause_new_stream=False):
+            return False
+
+        cur_actual = self.sink.get_current_size()
+        draw_hud(self.st, self.args, self.cur_file, cur_actual, self.size_lim, el,
+                 total_override=self.sink.get_total_bytes(self.st, cur_actual))
+
+        if self.st.new_file:
+            self.st.new_file = False
+            if not self.rotate(apply_args=True):
+                return False
+            self.refresh_monitor()
+
+        if self.st.rename and not self.do_rename():
+            return False
+
+        if self.st.show_settings:
+            self.st.show_settings = False
+            if prompt_settings(self.args):
+                self.st.error_msg = 'Settings updated'
+            self.st._drawn = False
+        return True
+
+    def _cleanup(self):
+        if self.stream is not None:
             try:
-                open_next_file()
-                stream = AudioInputStream(samplerate=sr, channels=ch, dtype=dt, blocksize=bs,
-                                          device=args.device, bit_depth=bd)
-                stream.start()
-            except Exception as exc:
-                halt(f'Could not start recording: {exc}')
+                self.stream.stop()
+            except Exception:
+                pass
+            if not self.was_paused and self.cur_file and not self.st.fatal_msg:
+                try:
+                    for chunk in self.stream.drain():
+                        chunk = apply_gain(chunk, self.st.gain, self.bd, prev_gain=self.prev_gain)
+                        self.prev_gain = self.st.gain
+                        self.write_chunk(chunk)
+                except Exception:
+                    pass
+            try:
+                self.stream.close()
+            except Exception:
+                pass
+        if self.monitor_stream is not None:
+            try:
+                self.monitor_stream.stop()
+                self.monitor_stream.close()
+            except Exception:
+                pass
+        self.sink.close()
+        if isinstance(self.sink, CompressedSink) and self.cur_file:
+            self.st.total_bytes += _get_file_size(self.cur_file)
 
-            while st.running:
-                el = elapsed()
-                if md > 0 and el >= md:
-                    break
+    def run(self):
+        set_raw_terminal()
+        try:
+            # Run the pre-flight device test BEFORE touching the output directory, so a
+            # failed start can never delete existing recordings.
+            draw_startup(self.args)
+            self.sr = self.args.sample_rate
+            self.ch = self.args.channels
+            print(ANSI['hide_cursor'], end='')
 
-                # Handle pause: read keys and update HUD, but don't process audio
-                if st.paused:
-                    if not was_paused:
-                        stream.pause()
-                        was_paused = True
-                        pause_started = time.time()
-                    st.read_key()
-                    old_stream = stream
-                    stream = handle_device_switch(st, args, stream, sr, ch, dt, bs,
-                                              before_switch=flush_old_stream)
-                    if stream is None:
-                        halt('Input device lost')
+            self.bs = int(self.sr * CHUNK_DURATION)
+            self.dt = get_audio_dtype(self.bd)
+            self.t0 = time.time()
+
+            try:
+                try:
+                    self.open_next_file()
+                    self.stream = AudioInputStream(
+                        samplerate=self.sr, channels=self.ch, dtype=self.dt,
+                        blocksize=self.bs, device=self.args.device, bit_depth=self.bd)
+                    self.stream.start()
+                except Exception as exc:
+                    self.halt(f'Could not start recording: {exc}')
+
+                while self.st.running:
+                    el = self.elapsed()
+                    if self.md > 0 and el >= self.md:
                         break
-                    if stream is not old_stream:
-                        stream.pause()  # new device must not record while paused
-                    monitor_stream, monitor_channels = handle_monitor_toggle(
-                        st, monitor_stream, args.sample_rate, args.channels, dt)
-                    if monitor_stream is None:
-                        monitor_params = None
-                    elif monitor_params is None:
-                        monitor_params = (args.sample_rate, args.channels)
-                    if st.rename and not do_rename():
-                        break
-                    if st.new_file:
-                        st.new_file = False
-                        if not rotate(apply_args=True):
+                    if self.st.paused:
+                        if not self._handle_paused_tick(el):
                             break
-                        refresh_monitor()
-                    cur_actual = sink.get_current_size()
-                    draw_hud(st, args, cur_file, cur_actual, size_lim, el,
-                             total_override=sink.get_total_bytes(st, cur_actual))
-                    time.sleep(0.1)
-                    continue
-
-                if was_paused:
-                    stream.resume()
-                    was_paused = False
-                    paused_total += time.time() - pause_started
-                    pause_started = None
-
-                # Automatic size-limit rotation
-                cur_actual = sink.get_current_size()
-                if cur_actual >= size_lim:
-                    if not rotate():
+                        continue
+                    if not self._process_active_tick(el):
                         break
-                    st.read_key()
-                    draw_hud(st, args, cur_file, 0, size_lim, el,
-                             total_override=sink.get_total_bytes(st, 0))
-                    continue
-
-                data, ov = stream.read(bs)
-                if ov:
-                    st.drops += 1
-
-                # Ensure 24-bit audio in int32 container is properly scaled if mock/direct stream was used
-                if bd == 24 and data.dtype == np.int32 and len(data) > 0 and (np.min(data) < -8388608 or np.max(data) > 8388607):
-                    data = (data >> 8).astype(np.int32)
-
-                # Determine input level for Auto Gain
-                raw_db = rms_db(data, bd)
-
-                # Auto Gain control
-                # Targets recorded Level near -38 to -42 dBFS (center: -40 dBFS)
-                if st.auto_gain and raw_db > -65.0:
-                    cur_gain_db = st.gain_db()
-                    current_out_db = raw_db + cur_gain_db
-                    speed = 2.0 if st.auto_gain == 2 else 1.0
-
-                    # Too loud (> -38 dB): attack (reduce gain)
-                    if current_out_db > -38.0:
-                        excess = current_out_db - (-38.0)
-                        attack_step = min(6.0, max(0.5, excess * 0.35 * speed))
-                        new_gain_db = max(-30.0, cur_gain_db - attack_step)
-                        st.gain = 10.0 ** (new_gain_db / 20.0)
-                    # Too quiet (< -42 dB): release (increase gain)
-                    elif current_out_db < -42.0:
-                        deficit = (-42.0) - current_out_db
-                        release_step = min(2.5, max(0.2, deficit * 0.15 * speed))
-                        new_gain_db = min(30.0, cur_gain_db + release_step)
-                        st.gain = 10.0 ** (new_gain_db / 20.0)
-
-                # Apply gain to recorded audio with smooth envelope transition
-                applied_gain = st.gain
-                data = apply_gain(data, applied_gain, bd, prev_gain=prev_gain)
-                prev_gain = applied_gain
-
-                # Measure output metrics on actual recorded audio.
-                # Widen to int64 first: np.abs(int16(-32768)) overflows back to -32768.
-                mx_val = (2 ** (bd - 1)) - 1
-                abs_data = (np.abs(data.astype(np.int64)) if len(data) > 0
-                            else np.zeros(1, dtype=np.int64))
-                peak = int(np.max(abs_data))
-                st.peak_db = 20.0 * np.log10(peak / mx_val) if peak > 0 else -100.0
-                clip_count = int(np.sum(abs_data >= mx_val * 0.999))
-                st.clipping += clip_count
-                if clip_count > 0 and st.auto_gain:
-                    # Rapid limiter backoff on hard clip
-                    cur_gain_db = max(-30.0, st.gain_db() - 3.0)
-                    st.gain = 10.0 ** (cur_gain_db / 20.0)
-
-                if st.monitor and monitor_stream is not None:
-                    try:
-                        write_monitor_audio(monitor_stream, monitor_channels, data, bd)
-                    except Exception as exc:
-                        st.error_msg = f'Monitor error: {exc}'
-                        try:
-                            monitor_stream.stop()
-                            monitor_stream.close()
-                        except Exception:
-                            pass
-                        monitor_stream = None
-                        monitor_params = None
-                        st.monitor = False
-
-                db = rms_db(data, bd)
-                st.current_db = db
-                st.levels.append(db)
-                if len(st.levels) > 40:
-                    st.levels.pop(0)
-
-                # Write audio chunk to sink with crash recovery
-                try:
-                    write_chunk(data)
-                    st.expire_error()
-                except (BrokenPipeError, OSError) as exc:
-                    if not recover_from_sink_failure(exc, data):
-                        break
-
-                st.read_key()
-                stream = handle_device_switch(st, args, stream, sr, ch, dt, bs,
-                                              before_switch=flush_old_stream)
-                if stream is None:
-                    halt('Input device lost')
-                    break
-                monitor_stream, monitor_channels = handle_monitor_toggle(
-                    st, monitor_stream, args.sample_rate, args.channels, dt)
-                if monitor_stream is None:
-                    monitor_params = None
-                elif monitor_params is None:
-                    monitor_params = (args.sample_rate, args.channels)
-                cur_actual = sink.get_current_size()
-                draw_hud(st, args, cur_file, cur_actual, size_lim, el,
-                         total_override=sink.get_total_bytes(st, cur_actual))
-
-                # Manual new-file rotation (or device switch rotation)
-                if st.new_file:
-                    st.new_file = False
-                    if not rotate(apply_args=True):
-                        break
-                    refresh_monitor()
-
-                # Rename
-                if st.rename and not do_rename():
-                    break
-        except KeyboardInterrupt:
-            pass
+            except KeyboardInterrupt:
+                pass
+            finally:
+                self._cleanup()
         finally:
-            if stream is not None:
-                try:
-                    stream.stop()
-                except Exception:
-                    pass
-                if not was_paused and cur_file and not st.fatal_msg:
-                    # Audio captured but not yet written (e.g. after a long prompt)
-                    try:
-                        for chunk in stream.drain():
-                            chunk = apply_gain(chunk, st.gain, bd, prev_gain=prev_gain)
-                            prev_gain = st.gain
-                            write_chunk(chunk)
-                    except Exception:
-                        pass
-                try:
-                    stream.close()
-                except Exception:
-                    pass
-            if monitor_stream is not None:
-                try:
-                    monitor_stream.stop()
-                    monitor_stream.close()
-                except Exception:
-                    pass
-            sink.close()
-            if isinstance(sink, CompressedSink) and cur_file:
-                st.total_bytes += _get_file_size(cur_file)
-    finally:
-        restore_terminal()
-        _print_session_summary(st)
+            restore_terminal()
+            _print_session_summary(self.st)
+
+
+def record_engine(args, sink):
+    """Unified audio recording event loop supporting all audio sinks."""
+    RecordingSession(args, sink).run()
 
 
 def record_wav(args):
