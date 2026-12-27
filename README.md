@@ -53,13 +53,15 @@ python audio_recorder.py --output-dir D:\recordings
 | `-s` | `4000000000` | Max file size per file (bytes or units: e.g. 4GB, 500MB) |
 | `-m` | `4` | Max files to keep |
 | `-b` | `320` | Bit rate (kbps, compressed formats) |
-| `-d` | `16` | Bit depth: 8, 16, 24, 32 |
+| `-d` | `24` | Bit depth: 8, 16, 24, 32 |
 | `-r` | `48000` | Sample rate (Hz) |
 | `-c` | `2` | Audio channels |
 | `-l` | `999999` | Max duration (seconds, 0=unlimited) |
 | `--output-dir` | `.` | Output directory |
 | `--device` | system default | Audio input device name or index |
 | `--monitor-device` | system default | Audio output device name or index for monitoring |
+| `--auto-gain-target` | `-40.0` | Auto-gain target level in dBFS |
+| `--auto-gain-deadband` | `2.0` | Auto-gain deadband width in dB |
 | `--list-devices` | — | List input devices and exit |
 
 ## Interactive HUD
@@ -88,13 +90,14 @@ Live display during recording:
 | `-` | Decrease gain (-1 dB, min -30 dB) |
 | `0` | Reset gain to unity (0 dB, ×1.00) |
 | `A` | Cycle auto-gain (off → normal → fast) |
-| `Shift+B` | Boss Mode — blank screen, show only fill % (`R`, `D`, `M` are ignored while blanked) |
+| `S` | Open runtime settings menu (also saves to config) |
+| `Shift+B` | Boss Mode — blank screen, show only fill % (`R`, `D`, `M`, `S` are ignored while blanked) |
 | `b` | Unblank — return to full dashboard |
 | `Ctrl+C` | Stop recording |
 
 ## Configuration file
 
-Defaults can be stored in `~/.blakboxrc` (TOML; needs Python 3.11+ or the `tomli` package). Command-line flags override it. Recognised keys:
+Defaults are stored in `$XDG_CONFIG_HOME/blakbox/config.toml` (default `~/.config/blakbox/config.toml`; legacy `~/.blakboxrc` is automatically migrated). Needs Python 3.11+ or the `tomli` package to read, and `tomli_w` to save. CLI flags override and persist new defaults. Recognised keys:
 
 ```toml
 format = "flac"          # wav | mp3 | flac | ogg   (CLI: --file-format)
@@ -105,6 +108,8 @@ bit_depth = 24           # 8 | 16 | 24 | 32
 sample_rate = 48000
 channels = 2
 length = 0               # seconds, 0 = unlimited
+auto_gain_target = -40.0
+auto_gain_deadband = 2.0
 output_dir = "."          # current directory (default)
 device = ""              # name or index, "" = system default
 monitor_device = ""
