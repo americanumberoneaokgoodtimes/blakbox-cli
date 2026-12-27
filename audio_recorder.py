@@ -6,7 +6,53 @@ Streams recorded audio to rotating files (WAV, MP3, FLAC, OGG).
 Live HUD: progress bars, disk space, microphone level graph, gain control.
 """
 
-VERSION = '1.4.0'
+from blakbox_core.constants import (
+    ANSI,
+    CHUNK_DURATION,
+    DEFAULT_AUTO_GAIN_DEADBAND,
+    DEFAULT_AUTO_GAIN_TARGET,
+    DEFAULT_BIT_DEPTH,
+    DEFAULT_BIT_RATE,
+    DEFAULT_CHANNELS,
+    DEFAULT_LENGTH,
+    DEFAULT_MAX_RECORDINGS,
+    DEFAULT_SIZE_LIMIT,
+    DEFAULT_SAMPLE_RATE,
+    ERROR_DISPLAY_SECONDS,
+    FFMPEG_FINALIZE_TIMEOUT_S,
+    MAX_INPUT_QUEUE_CHUNKS,
+    MP3_SAMPLE_RATES,
+    SINK_FAILURE_LIMIT,
+    SINK_FAILURE_WINDOW_S,
+    SUPPORTED_FORMATS,
+    VERSION,
+    WAV_HEADER_BYTES,
+    WAV_MAX_FILE_BYTES,
+    _INVALID_NAME_CHARS,
+    _SIZE_SUFFIXES,
+)
+from blakbox_core.dsp import (
+    apply_gain,
+    build_ffmpeg_cmd,
+    get_audio_dtype,
+    get_ffmpeg_fmt,
+    pack_int24,
+    pack_pcm_bytes,
+    rms_db,
+    write_wav_frames,
+)
+from blakbox_core.sinks import AudioSink, CompressedSink, WavSink
+from blakbox_core.storage import (
+    _indexed_files,
+    _parse_index,
+    cleanup_oldest,
+    fmt_size,
+    fmt_time,
+    lvl_bar,
+    next_filename,
+    pbar,
+    sparkline,
+)
 
 import argparse
 import atexit
@@ -120,49 +166,7 @@ def enable_windows_ansi():
         pass
 
 
-SUPPORTED_FORMATS = ['wav', 'mp3', 'flac', 'ogg']
-DEFAULT_SIZE_LIMIT = 4000000000
-DEFAULT_MAX_RECORDINGS = 4
-DEFAULT_BIT_DEPTH = 24
-DEFAULT_BIT_RATE = 320
-DEFAULT_SAMPLE_RATE = 48000
-DEFAULT_CHANNELS = 2
-DEFAULT_LENGTH = 999999
-DEFAULT_AUTO_GAIN_TARGET = -40.0   # center target level in dBFS
-DEFAULT_AUTO_GAIN_DEADBAND = 2.0   # deadband width in dB (±N around target)
-CHUNK_DURATION = 0.5
-WAV_HEADER_BYTES = 44
-# The RIFF/WAVE container stores sizes as 32-bit values; leave headroom for one chunk.
-WAV_MAX_FILE_BYTES = 4_294_967_295 - 64 * 1024 * 1024
-# Bounded input queue (chunks). ~2 minutes of audio; beyond that chunks are dropped and counted.
-MAX_INPUT_QUEUE_CHUNKS = 240
-# libmp3lame only supports these sample rates.
-MP3_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
-# Sink failure circuit-breaker: this many failures inside the window halts recording.
-SINK_FAILURE_LIMIT = 3
-SINK_FAILURE_WINDOW_S = 60.0
-ERROR_DISPLAY_SECONDS = 5.0
-FFMPEG_FINALIZE_TIMEOUT_S = 30
-
-ANSI = {
-    'reset': '\033[0m',
-    'bold': '\033[1m',
-    'dim': '\033[2m',
-    'red': '\033[91m',
-    'green': '\033[92m',
-    'yellow': '\033[93m',
-    'blue': '\033[94m',
-    'magenta': '\033[95m',
-    'cyan': '\033[96m',
-    'white': '\033[97m',
-    'hide_cursor': '\033[?25l',
-    'show_cursor': '\033[?25h',
-    'clear': '\033[2J',
-    'home': '\033[H',
-    'up': '\033[A',
-    'clear_line': '\033[K',
-    'clear_to_end': '\033[J',
-}
+# Constants imported from blakbox_core.constants
 
 
 def _get_config_path():
@@ -190,8 +194,6 @@ def _migrate_old_config():
 
 CONFIG_PATH = _get_config_path()
 _migrate_old_config()
-
-_INVALID_NAME_CHARS = set('<>:"/\\|?*')
 
 
 def validate_base_name(name):
@@ -266,18 +268,7 @@ def check_ffmpeg():
         sys.exit(1)
 
 
-_SIZE_SUFFIXES = (
-    ('GIB', 1024 ** 3),
-    ('GB', 1_000_000_000),
-    ('G', 1_000_000_000),
-    ('MIB', 1024 ** 2),
-    ('MB', 1_000_000),
-    ('M', 1_000_000),
-    ('KIB', 1024),
-    ('KB', 1_000),
-    ('K', 1_000),
-    ('B', 1),
-)
+# parse_size_str uses _SIZE_SUFFIXES imported from blakbox_core.constants
 
 
 def parse_size_str(val):
@@ -599,25 +590,7 @@ def parse_args():
     return args
 
 
-# ---------------------------------------------------------------------------
-# Formatting helpers
-# ---------------------------------------------------------------------------
-
-def fmt_size(b):
-    if b >= 1024 ** 3:
-        return f'{b / 1024 ** 3:.2f} GB'
-    elif b >= 1024 ** 2:
-        return f'{b / 1024 ** 2:.2f} MB'
-    elif b >= 1024:
-        return f'{b / 1024:.2f} KB'
-    return f'{b} B'
-
-
-def fmt_time(s):
-    h = int(s) // 3600
-    m = (int(s) % 3600) // 60
-    s = int(s) % 60
-    return f'{h:02d}:{m:02d}:{s:02d}'
+# fmt_size / fmt_time imported from blakbox_core.storage
 
 
 # ---------------------------------------------------------------------------
@@ -1369,206 +1342,7 @@ def _get_file_size(path):
         return 0
 
 
-# ---------------------------------------------------------------------------
-# Progress / level bar renderers
-# ---------------------------------------------------------------------------
-
-def pbar(frac, width=26):
-    """Render a progress bar. frac is 0.0–1.0."""
-    f = int(width * min(1.0, max(0.0, frac)))
-    return '#' * f + '-' * (width - f)
-
-
-def lvl_bar(db, width=20):
-    n = 0 if db < -60 else 1 if db > 0 else (db + 60) / 60
-    f = int(width * n)
-    return '#' * f + '-' * (width - f)
-
-
-def sparkline(levels, width=28):
-    if not levels:
-        return ' ' * width
-    chars = '._-+=*^#'
-    mn, mx = min(levels), max(levels)
-    rng = mx - mn if mx != mn else 1
-    return ''.join(chars[int((l - mn) / rng * (len(chars) - 1))]
-                   for l in levels[-width:])
-
-
-# ---------------------------------------------------------------------------
-# File rotation helpers  (BUG-01 fix: monotonic index to avoid overwrites)
-# ---------------------------------------------------------------------------
-
-def _parse_index(path, base, fmt):
-    """Extract the numeric suffix from a rotated filename, or None."""
-    name = os.path.splitext(os.path.basename(path))[0]
-    prefix = f'{base}_'
-    if not name.startswith(prefix):
-        return None
-    suffix = name[len(prefix):]
-    if not suffix.isdigit():
-        return None
-    return int(suffix)
-
-
-def _indexed_files(base, fmt, out_dir):
-    """Return [(index, path)] of files named exactly '{base}_{NNNN}.{fmt}', sorted by index.
-
-    The glob pattern is escaped, and files whose suffix is not a pure number
-    (e.g. 'rec_backup.wav' when base is 'rec') are never returned.
-    """
-    pattern = os.path.join(glob.escape(out_dir), f'{glob.escape(base)}_*.{glob.escape(fmt)}')
-    found = []
-    for f in glob.glob(pattern):
-        idx = _parse_index(f, base, fmt)
-        if idx is not None:
-            found.append((idx, f))
-    found.sort()
-    return found
-
-
-def cleanup_oldest(base, fmt, out_dir, max_r):
-    files = [f for _, f in _indexed_files(base, fmt, out_dir)]
-    while len(files) >= max_r:
-        try:
-            os.remove(files[0])
-        except OSError:
-            pass
-        files.pop(0)
-
-
-def next_filename(base, fmt, out_dir):
-    """Return the next output path using a monotonic index.
-
-    Finds the highest existing index and adds 1, so rotation after cleanup
-    never collides with a file that was just kept (fixes BUG-01 data-loss).
-    """
-    existing = _indexed_files(base, fmt, out_dir)
-    max_idx = existing[-1][0] if existing else 0
-    return os.path.join(out_dir, f'{base}_{max_idx + 1:04d}.{fmt}')
-
-
-# ---------------------------------------------------------------------------
-# Audio processing
-# ---------------------------------------------------------------------------
-
-def pack_int24(data):
-    """Convert int32 array (24-bit signed values) to 24-bit little-endian byte string (3 bytes/sample)."""
-    d = np.clip(np.nan_to_num(np.asarray(data).reshape(-1), nan=0.0), -8388608, 8388607).astype(np.int32)
-    b0 = (d & 0xFF).astype(np.uint8)
-    b1 = ((d >> 8) & 0xFF).astype(np.uint8)
-    b2 = ((d >> 16) & 0xFF).astype(np.uint8)
-    out = np.empty(d.size * 3, dtype=np.uint8)
-    out[0::3] = b0
-    out[1::3] = b1
-    out[2::3] = b2
-    return out.tobytes()
-
-
-def pack_pcm_bytes(data, bd, unsigned_8bit=False):
-    """Serialize audio array into explicit little-endian PCM byte string for given bit depth."""
-    if bd == 24:
-        return pack_int24(data)
-    elif bd == 8:
-        if unsigned_8bit:
-            return np.clip(data.astype(np.int16) + 128, 0, 255).astype(np.uint8).tobytes()
-        return np.asarray(data, dtype=np.int8).tobytes()
-    elif bd == 16:
-        return np.asarray(data, dtype='<i2').tobytes()
-    elif bd == 32:
-        return np.asarray(data, dtype='<i4').tobytes()
-    return data.tobytes()
-
-
-def write_wav_frames(wf, data, bd):
-    """Write audio frames to an open wave.Wave_write, handling 8-bit and 24-bit correctly."""
-    wf.writeframes(pack_pcm_bytes(data, bd, unsigned_8bit=True))
-
-
-def apply_gain(data, gain, bit_depth=None, prev_gain=None):
-    """Apply gain with round-to-nearest-even quantization and optional smooth envelope ramping."""
-    if prev_gain is None:
-        prev_gain = gain
-    if gain == 1.0 and prev_gain == 1.0:
-        return data
-    if len(data) == 0:
-        return data
-    if bit_depth is not None and bit_depth in (8, 16, 24, 32):
-        mn = -(2 ** (bit_depth - 1))
-        mx = (2 ** (bit_depth - 1)) - 1
-    else:
-        mn = np.iinfo(data.dtype).min
-        mx = np.iinfo(data.dtype).max
-    f = data.astype(np.float64)
-    if prev_gain != gain:
-        # Smooth linear gain ramp over initial ~21ms (up to 1024 frames) to prevent boundary clicks
-        ramp_len = min(len(f), 1024)
-        envelope = np.full(len(f), gain, dtype=np.float64)
-        envelope[:ramp_len] = np.linspace(prev_gain, gain, ramp_len, endpoint=True)
-        if f.ndim > 1:
-            envelope = envelope[:, np.newaxis]
-        d = np.nan_to_num(f * envelope, nan=0.0)
-    else:
-        d = np.nan_to_num(f * gain, nan=0.0)
-    return np.clip(np.rint(d), mn, mx).astype(data.dtype)
-
-
-def rms_db(data, bit_depth):
-    if len(data) == 0:
-        return -100.0
-    mx = float(2 ** (bit_depth - 1))
-    f = data.astype(np.float64) / mx
-    r = np.sqrt(np.mean(f ** 2))
-    return 20.0 * np.log10(r) if r > 1e-10 else -100.0
-
-
-def get_audio_dtype(bd):
-    """Return numpy dtype for given bit depth."""
-    if bd == 8:
-        return np.int8
-    elif bd == 16:
-        return np.int16
-    elif bd in (24, 32):
-        return np.int32
-    return np.int16
-
-
-def get_ffmpeg_fmt(bd):
-    """Return ffmpeg PCM input format string for given bit depth."""
-    return {8: 's8', 16: 's16le', 24: 's24le', 32: 's32le'}.get(bd, 's16le')
-
-
-def build_ffmpeg_cmd(fmt, out_path, br, sr, ch, bd):
-    """Build the ffmpeg command list for streaming encode from stdin."""
-    infmt = get_ffmpeg_fmt(bd)
-    base = ['ffmpeg', '-y', '-loglevel', 'error', '-f', infmt, '-ar', str(sr), '-ac', str(ch), '-i', '-']
-    if fmt == 'mp3':
-        eff_br = max(32, min(320, int(br)))
-        extra = []
-        if sr not in MP3_SAMPLE_RATES:
-            extra += ['-ar', str(min(MP3_SAMPLE_RATES, key=lambda r: abs(r - sr)))]
-        if ch > 2:
-            extra += ['-ac', '2']
-        return base + ['-c:a', 'libmp3lame', '-b:a', f'{eff_br}k', '-compression_level', '2'] + extra + [out_path]
-    elif fmt == 'flac':
-        flac_opts = ['-c:a', 'flac', '-compression_level', '5']
-        if bd == 32:
-            flac_opts += ['-strict', '-2']
-        return base + flac_opts + [out_path]
-    elif fmt == 'ogg':
-        # Clamp bitrate to libvorbis supported range for channel count and sample rate
-        max_br = 240 if ch == 1 else 320
-        min_br = 32
-        if sr <= 8000:
-            max_br = 32
-        elif sr <= 24000:
-            max_br = 64 if ch == 1 else 160
-            min_br = 48
-        else:
-            min_br = 48
-        eff_br = max(min_br, min(max_br, int(br)))
-        return base + ['-c:a', 'libvorbis', '-b:a', f'{eff_br}k', out_path]
-    raise ValueError(f'Unsupported format: {fmt}')
+# pbar, lvl_bar, sparkline, file rotation, and DSP helpers imported from blakbox_core
 
 
 # ---------------------------------------------------------------------------
@@ -1936,195 +1710,7 @@ def _print_session_summary(st):
                   f'  {ANSI["dim"]}{fmt_size(sz)}{ANSI["reset"]}{tag}')
 
 
-# ---------------------------------------------------------------------------
-# Audio Sink Abstractions (TASK-P4-01: unified loop architecture)
-# ---------------------------------------------------------------------------
-
-class AudioSink:
-    """Abstract base class for audio recording sinks."""
-    fmt = 'wav'
-
-    def open(self, path, sr, ch, bd, br=None):
-        raise NotImplementedError
-
-    def write(self, data, bd):
-        raise NotImplementedError
-
-    def close(self):
-        raise NotImplementedError
-
-    def get_current_size(self):
-        raise NotImplementedError
-
-    def on_rotate(self, st):
-        pass
-
-    def get_total_bytes(self, st, cur_size):
-        raise NotImplementedError
-
-
-class WavSink(AudioSink):
-    """Audio sink for writing uncompressed WAV audio files.
-
-    The file handle is owned here (not by `wave`) so it can be flushed after every
-    chunk; the WAV header is re-patched by `wave` on each write, so a crash loses
-    at most the chunk in flight.
-    """
-    fmt = 'wav'
-
-    def __init__(self):
-        self.wf = None
-        self._fh = None
-        self.cur_file_size = WAV_HEADER_BYTES
-        self.cur_path = None
-
-    def open(self, path, sr, ch, bd, br=None):
-        self.close()
-        self.cur_path = path
-        self._fh = open(path, 'wb')
-        try:
-            self.wf = wave.open(self._fh, 'wb')
-            self.wf.setnchannels(ch)
-            self.wf.setsampwidth(bd // 8)
-            self.wf.setframerate(sr)
-        except Exception:
-            self.wf = None
-            self._fh.close()
-            self._fh = None
-            raise
-        self.cur_file_size = WAV_HEADER_BYTES
-
-    def write(self, data, bd):
-        if self.wf is not None:
-            write_wav_frames(self.wf, data, bd)
-            fb = data.size * 3 if bd == 24 else data.nbytes
-            self.cur_file_size += fb
-            if self._fh is not None:
-                self._fh.flush()
-            return fb
-        return 0
-
-    def close(self):
-        if self.wf is not None:
-            try:
-                self.wf.close()
-            except Exception:
-                pass
-            self.wf = None
-        if self._fh is not None:
-            try:
-                self._fh.close()
-            except Exception:
-                pass
-            self._fh = None
-
-    def get_current_size(self):
-        return self.cur_file_size
-
-    def on_rotate(self, st):
-        self.close()
-
-    def get_total_bytes(self, st, cur_size):
-        return st.total_bytes
-
-
-class CompressedSink(AudioSink):
-    """Audio sink streaming PCM audio to ffmpeg subprocess via stdin pipe."""
-    def __init__(self, fmt, bit_rate):
-        self.fmt = fmt
-        self.bit_rate = bit_rate
-        self.proc = None
-        self.cur_path = None
-        self.sr = None
-        self.ch = None
-        self.bd = None
-        self._err = None
-        self.last_error = None
-
-    def _read_err(self):
-        """Return the tail of ffmpeg's stderr output (empty string if unavailable)."""
-        if self._err is None:
-            return ''
-        try:
-            self._err.flush()
-            self._err.seek(0)
-            return self._err.read().decode(errors='replace').strip()[-300:]
-        except Exception:
-            return ''
-
-    def open(self, path, sr, ch, bd, br=None):
-        self.close()
-        self.cur_path = path
-        self.sr = sr
-        self.ch = ch
-        self.bd = bd
-        if br is not None:
-            self.bit_rate = br
-        cmd = build_ffmpeg_cmd(self.fmt, path, self.bit_rate, sr, ch, bd)
-        # stderr goes to a temp file: nothing needs draining, and the text is
-        # available to report if ffmpeg dies.
-        self._err = tempfile.TemporaryFile()
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=self._err)
-        for _ in range(4):
-            time.sleep(0.05)
-            if self.proc.poll() is not None:
-                break
-        if self.proc.poll() is not None:
-            err = self._read_err()
-            self.close()
-            raise RuntimeError(f'ffmpeg failed to start: {err}')
-
-    def write(self, data, bd):
-        if self.proc and self.proc.poll() is None:
-            raw = pack_pcm_bytes(data, bd, unsigned_8bit=False)
-            self.proc.stdin.write(raw)
-            self.proc.stdin.flush()
-            return len(raw)
-        else:
-            detail = self._read_err()
-            raise BrokenPipeError(f'ffmpeg process died unexpectedly: {detail}' if detail
-                                  else 'ffmpeg process died unexpectedly')
-
-    def close(self):
-        if self.proc is None:
-            return
-        try:
-            self.proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        self.last_error = None
-        try:
-            # Finalizing (flushing the encoder, writing the footer) can be slow on a
-            # loaded machine; killing early would truncate the file.
-            rc = self.proc.wait(timeout=FFMPEG_FINALIZE_TIMEOUT_S)
-            if isinstance(rc, int) and rc != 0:
-                self.last_error = f'ffmpeg exited with code {rc}: {self._read_err()}'
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            self.last_error = 'ffmpeg did not finish in time and was killed; file may be truncated'
-        self.proc = None
-        if self._err is not None:
-            try:
-                self._err.close()
-            except Exception:
-                pass
-            self._err = None
-
-    def get_current_size(self):
-        return _get_file_size(self.cur_path) if self.cur_path else 0
-
-    def on_rotate(self, st):
-        if self.proc is None:
-            return  # already finalized; don't count this file twice
-        actual = self.get_current_size()
-        self.close()
-        st.total_bytes += actual
-        if self.last_error:
-            st.error_msg = self.last_error
-
-    def get_total_bytes(self, st, cur_size):
-        return st.total_bytes + cur_size
+# AudioSink, WavSink, CompressedSink imported from blakbox_core.sinks
 
 
 class RecordingSession:
