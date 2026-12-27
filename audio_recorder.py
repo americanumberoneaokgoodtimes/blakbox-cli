@@ -266,6 +266,20 @@ def check_ffmpeg():
         sys.exit(1)
 
 
+_SIZE_SUFFIXES = (
+    ('GIB', 1024 ** 3),
+    ('GB', 1_000_000_000),
+    ('G', 1_000_000_000),
+    ('MIB', 1024 ** 2),
+    ('MB', 1_000_000),
+    ('M', 1_000_000),
+    ('KIB', 1024),
+    ('KB', 1_000),
+    ('K', 1_000),
+    ('B', 1),
+)
+
+
 def parse_size_str(val):
     """Parse size string with optional unit suffix (e.g. '4GB', '500MB', '100K') to bytes."""
     if val is None:
@@ -275,35 +289,11 @@ def parse_size_str(val):
     if isinstance(val, str):
         v = val.strip().upper()
         multiplier = 1
-        if v.endswith('GIB'):
-            multiplier = 1024 ** 3
-            v = v[:-3]
-        elif v.endswith('GB'):
-            multiplier = 1_000_000_000
-            v = v[:-2]
-        elif v.endswith('G'):
-            multiplier = 1_000_000_000
-            v = v[:-1]
-        elif v.endswith('MIB'):
-            multiplier = 1024 ** 2
-            v = v[:-3]
-        elif v.endswith('MB'):
-            multiplier = 1_000_000
-            v = v[:-2]
-        elif v.endswith('M'):
-            multiplier = 1_000_000
-            v = v[:-1]
-        elif v.endswith('KIB'):
-            multiplier = 1024
-            v = v[:-3]
-        elif v.endswith('KB'):
-            multiplier = 1_000
-            v = v[:-2]
-        elif v.endswith('K'):
-            multiplier = 1_000
-            v = v[:-1]
-        elif v.endswith('B'):
-            v = v[:-1]
+        for suffix, mult in _SIZE_SUFFIXES:
+            if v.endswith(suffix):
+                multiplier = mult
+                v = v[:-len(suffix)]
+                break
         try:
             return int(float(v) * multiplier)
         except ValueError:
@@ -871,18 +861,89 @@ def prompt_select_output_device(current_output_device=None):
     )
 
 
-def prompt_settings(args):
-    """Interactive settings menu for runtime-configurable options.
-    Returns dict of changed settings, or None if cancelled."""
-    print(f'{ANSI["show_cursor"]}', end='')
+def _render_settings_menu(settings, show_cursor=False):
+    """Render the interactive settings menu."""
+    if show_cursor:
+        print(f'{ANSI["show_cursor"]}', end='')
     print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
     print(f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}')
     print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}SETTINGS'
           f'{ANSI["reset"]}{" " * 42}{ANSI["cyan"]}|{ANSI["reset"]}')
     print(f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}')
     print()
+    for i, (_key, label, current, help_text, _min_val, _max_val) in enumerate(settings):
+        print(f'  {ANSI["yellow"]}[{i+1}]{ANSI["reset"]} {ANSI["white"]}{label}{ANSI["reset"]}: '
+              f'{ANSI["cyan"]}{current}{ANSI["reset"]}  {ANSI["dim"]}({help_text}){ANSI["reset"]}')
+    print()
+    print(f'  {ANSI["dim"]}Enter number to edit, [S]ave to config, [Enter] to cancel{ANSI["reset"]}')
 
-    # Settings that can be changed at runtime
+
+def _save_settings_changes(changes):
+    """Persist runtime setting changes to the config file."""
+    if not changes:
+        return
+    key_map = {
+        'auto_gain_target': 'auto_gain_target',
+        'auto_gain_deadband': 'auto_gain_deadband',
+        'bit_rate': 'bit_rate',
+        'size': 'size',
+        'max_recordings': 'max_recordings',
+    }
+    config_to_save = {key_map[k]: v for k, v in changes.items() if k in key_map}
+    if config_to_save:
+        existing_config = load_config()
+        existing_config.update(config_to_save)
+        save_config(existing_config)
+        print(f'  {ANSI["green"]}Settings saved to config file.{ANSI["reset"]}')
+        time.sleep(0.5)
+
+
+def _edit_setting_entry(args, settings, idx, changes):
+    """Prompt for and validate a single setting entry edit."""
+    key, label, current, help_text, min_val, max_val = settings[idx]
+    val_str = _readline_echo(f'  New {label} [{current}]: {ANSI["cyan"]}')
+    print(f'{ANSI["reset"]}', end='')
+    val_str = val_str.strip()
+    if not val_str:
+        return
+
+    if key == 'size':
+        try:
+            new_val = parse_size_str(val_str)
+            if new_val <= 0:
+                print(f'  {ANSI["red"]}Value must be > 0.{ANSI["reset"]}')
+                return
+            changes[key] = new_val
+            args.size = new_val
+            settings[idx] = (key, label, fmt_size(new_val), help_text, min_val, max_val)
+            print(f'  {ANSI["green"]}Updated.{ANSI["reset"]}')
+        except Exception:
+            print(f'  {ANSI["red"]}Invalid size format. Use e.g. 500MB, 2GB, 1GiB.{ANSI["reset"]}')
+        return
+
+    try:
+        parser_fn = float if key in ('auto_gain_target', 'auto_gain_deadband') else int
+        new_val = parser_fn(val_str)
+    except ValueError:
+        print(f'  {ANSI["red"]}Invalid number.{ANSI["reset"]}')
+        return
+
+    if min_val is not None and new_val < min_val:
+        print(f'  {ANSI["red"]}Value must be >= {min_val}.{ANSI["reset"]}')
+        return
+    if max_val is not None and new_val > max_val:
+        print(f'  {ANSI["red"]}Value must be <= {max_val}.{ANSI["reset"]}')
+        return
+
+    changes[key] = new_val
+    setattr(args, key, new_val)
+    settings[idx] = (key, label, str(new_val), help_text, min_val, max_val)
+    print(f'  {ANSI["green"]}Updated.{ANSI["reset"]}')
+
+
+def prompt_settings(args):
+    """Interactive settings menu for runtime-configurable options.
+    Returns dict of changed settings, or None if cancelled."""
     settings = [
         ('auto_gain_target', 'Auto-gain target (dBFS)', args.auto_gain_target,
          'Target level for auto-gain. Range: -80 to 0', -80.0, 0.0),
@@ -895,13 +956,7 @@ def prompt_settings(args):
         ('max_recordings', 'Max files to keep', args.max_recordings,
          'Applies immediately. Range: 1-100', 1, 100),
     ]
-
-    for i, (key, label, current, help_text, min_val, max_val) in enumerate(settings):
-        print(f'  {ANSI["yellow"]}[{i+1}]{ANSI["reset"]} {ANSI["white"]}{label}{ANSI["reset"]}: '
-              f'{ANSI["cyan"]}{current}{ANSI["reset"]}  {ANSI["dim"]}({help_text}){ANSI["reset"]}')
-
-    print()
-    print(f'  {ANSI["dim"]}Enter number to edit, [S]ave to config, [Enter] to cancel{ANSI["reset"]}')
+    _render_settings_menu(settings, show_cursor=True)
 
     changes = {}
     while True:
@@ -914,94 +969,20 @@ def prompt_settings(args):
             return None
 
         if resp in ('s', 'save'):
-            if changes:
-                # Save to config file
-                config_to_save = {}
-                key_map = {
-                    'auto_gain_target': 'auto_gain_target',
-                    'auto_gain_deadband': 'auto_gain_deadband',
-                    'bit_rate': 'bit_rate',
-                    'size': 'size',
-                    'max_recordings': 'max_recordings',
-                }
-                for k, v in changes.items():
-                    if k in key_map:
-                        config_to_save[key_map[k]] = v
-                if config_to_save:
-                    existing_config = load_config()
-                    existing_config.update(config_to_save)
-                    save_config(existing_config)
-                    print(f'  {ANSI["green"]}Settings saved to config file.{ANSI["reset"]}')
-                    time.sleep(0.5)
+            _save_settings_changes(changes)
             print(f'{ANSI["hide_cursor"]}', end='')
             return changes
 
         try:
             idx = int(resp) - 1
             if 0 <= idx < len(settings):
-                key, label, current, help_text, min_val, max_val = settings[idx]
-                if key == 'size':
-                    # Special handling for size with units
-                    val_str = _readline_echo(f'  New {label} [{current}]: {ANSI["cyan"]}')
-                    print(f'{ANSI["reset"]}', end='')
-                    val_str = val_str.strip()
-                    if val_str:
-                        try:
-                            new_val = parse_size_str(val_str)
-                            if new_val > 0:
-                                changes[key] = new_val
-                                # Update args for immediate display
-                                if key == 'size':
-                                    args.size = new_val
-                                settings[idx] = (key, label, fmt_size(new_val), help_text, min_val, max_val)
-                                print(f'  {ANSI["green"]}Updated.{ANSI["reset"]}')
-                            else:
-                                print(f'  {ANSI["red"]}Value must be > 0.{ANSI["reset"]}')
-                        except Exception:
-                            print(f'  {ANSI["red"]}Invalid size format. Use e.g. 500MB, 2GB, 1GiB.{ANSI["reset"]}')
-                else:
-                    val_str = _readline_echo(f'  New {label} [{current}]: {ANSI["cyan"]}')
-                    print(f'{ANSI["reset"]}', end='')
-                    val_str = val_str.strip()
-                    if val_str:
-                        try:
-                            if key in ('auto_gain_target', 'auto_gain_deadband', 'bit_rate'):
-                                new_val = float(val_str) if key in ('auto_gain_target', 'auto_gain_deadband') else int(val_str)
-                            else:
-                                new_val = int(val_str)
-
-                            # Validate range
-                            if min_val is not None and new_val < min_val:
-                                print(f'  {ANSI["red"]}Value must be >= {min_val}.{ANSI["reset"]}')
-                                continue
-                            if max_val is not None and new_val > max_val:
-                                print(f'  {ANSI["red"]}Value must be <= {max_val}.{ANSI["reset"]}')
-                                continue
-
-                            changes[key] = new_val
-                            # Update args for immediate display
-                            setattr(args, key, new_val)
-                            settings[idx] = (key, label, str(new_val), help_text, min_val, max_val)
-                            print(f'  {ANSI["green"]}Updated.{ANSI["reset"]}')
-                        except ValueError:
-                            print(f'  {ANSI["red"]}Invalid number.{ANSI["reset"]}')
+                _edit_setting_entry(args, settings, idx, changes)
             else:
                 print(f'  {ANSI["red"]}Invalid choice. Enter 1-{len(settings)}.{ANSI["reset"]}')
         except ValueError:
             print(f'  {ANSI["red"]}Invalid input.{ANSI["reset"]}')
 
-        # Redraw menu
-        print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
-        print(f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}')
-        print(f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}SETTINGS'
-              f'{ANSI["reset"]}{" " * 42}{ANSI["cyan"]}|{ANSI["reset"]}')
-        print(f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}')
-        print()
-        for i, (key, label, current, help_text, min_val, max_val) in enumerate(settings):
-            print(f'  {ANSI["yellow"]}[{i+1}]{ANSI["reset"]} {ANSI["white"]}{label}{ANSI["reset"]}: '
-                  f'{ANSI["cyan"]}{current}{ANSI["reset"]}  {ANSI["dim"]}({help_text}){ANSI["reset"]}')
-        print()
-        print(f'  {ANSI["dim"]}Enter number to edit, [S]ave to config, [Enter] to cancel{ANSI["reset"]}')
+        _render_settings_menu(settings)
 
 
 class AudioOutputStream:
@@ -1706,34 +1687,8 @@ class UIState:
 # HUD rendering
 # ---------------------------------------------------------------------------
 
-def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None):
-    now = time.time()
-    if S._last_disk_info is None or now - S._last_disk_time > 5:
-        S._last_disk_info = get_disk_info(args.output_dir)
-        S._last_disk_time = now
-    total_disk, _, free = S._last_disk_info
-
-    # Emergency disk space guard (< 50MB halts recording cleanly)
-    MIN_DISK_FREE_BYTES = 50 * 1024 * 1024
-    if free < MIN_DISK_FREE_BYTES:
-        S.error_msg = f'CRITICAL: Low disk space ({fmt_size(free)} free)! Halting recording.'
-        S.fatal_msg = S.error_msg
-        S.running = False
-
-    base = os.path.basename(cur_file)
-    free_pct = (free / total_disk * 100) if total_disk > 0 else 100.0
-    disk_used_frac = (total_disk - free) / total_disk if total_disk > 0 else 0.0
-    size_frac = min(1.0, cur_size / size_lim) if size_lim > 0 else 0.0
-    total_shown = total_override if total_override is not None else S.total_bytes
-
-    if S.blank:
-        print(f'{ANSI["clear"]}{ANSI["home"]}', end='', flush=True)
-        pct_disp = f'{size_frac * 100:.0f}%'
-        print(f'{ANSI["bold"]}{ANSI["white"]}{pct_disp}{ANSI["reset"]}'
-              f'  {ANSI["dim"]}[b] unblank{ANSI["reset"]}', end='', flush=True)
-        S._drawn = True
-        return
-
+def _resolve_hud_device_label(S, args):
+    """Return cached short display label for the active input device."""
     if args.device != S._cached_dev:
         S._cached_dev = args.device
         if args.device is None:
@@ -1746,24 +1701,30 @@ def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None
                 S._cached_dev_str = str(args.device)
         if len(S._cached_dev_str) > 22:
             S._cached_dev_str = S._cached_dev_str[:19] + '...'
-    dev_str = S._cached_dev_str
+    return S._cached_dev_str
+
+
+def _build_hud_lines(S, args, cur_file, cur_size, size_lim, elapsed, total_shown, free, total_disk):
+    """Build formatted HUD lines for display."""
+    base = os.path.basename(cur_file)
+    free_pct = (free / total_disk * 100) if total_disk > 0 else 100.0
+    disk_used_frac = (total_disk - free) / total_disk if total_disk > 0 else 0.0
+    size_frac = min(1.0, cur_size / size_lim) if size_lim > 0 else 0.0
+    dev_str = _resolve_hud_device_label(S, args)
     mon_status = 'ON' if S.monitor else 'OFF'
     mon_color = ANSI['green'] if S.monitor else ANSI['dim']
 
-    lb = lvl_bar(S.current_db)
-    sp = sparkline(S.levels)
     gb = S.gain_db()
     gc = ANSI['red'] if abs(gb) > 24 else ANSI['yellow'] if abs(gb) > 12 else ANSI['green']
     bc = ANSI['green'] if size_frac < 0.80 else ANSI['yellow'] if size_frac < 0.95 else ANSI['red']
     lc = ANSI['green'] if S.current_db < -6 else ANSI['yellow'] if S.current_db < -3 else ANSI['red']
     pc = ANSI['green'] if S.peak_db < -3 else ANSI['yellow'] if S.peak_db < 0 else ANSI['red']
     dc = ANSI['red'] if free_pct < 10 else ANSI['yellow'] if free_pct < 30 else ANSI['blue']
-    if S.auto_gain == 2:
-        ac, ag_str = ANSI['red'], 'AUTO 2x'
-    elif S.auto_gain == 1:
-        ac, ag_str = ANSI['green'], 'AUTO'
-    else:
-        ac, ag_str = ANSI['dim'], 'OFF'
+    ag_styles = {
+        2: (ANSI['red'], 'AUTO 2x'),
+        1: (ANSI['green'], 'AUTO'),
+    }
+    ac, ag_str = ag_styles.get(S.auto_gain, (ANSI['dim'], 'OFF'))
     cl = ANSI['red'] if S.clipping > 0 else ANSI['dim']
     rec_label = 'PAUSED' if S.paused else 'RECORDING'
     rec_color = ANSI['yellow'] if S.paused else ANSI['red']
@@ -1791,9 +1752,9 @@ def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None
         f' {dc}{fmt_size(free)}{ANSI["reset"]} free',
         f'         {fmt_size(total_disk)} total',
         '',
-        f'  {ANSI["white"]}Level{ANSI["reset"]} [{lc}{lb}{ANSI["reset"]}] {lc}{S.current_db:.1f} dB{ANSI["reset"]}',
+        f'  {ANSI["white"]}Level{ANSI["reset"]} [{lc}{lvl_bar(S.current_db)}{ANSI["reset"]}] {lc}{S.current_db:.1f} dB{ANSI["reset"]}',
         f'  {ANSI["white"]}Peak{ANSI["reset"]}  [{pc}{lvl_bar(S.peak_db)}{ANSI["reset"]}] {pc}{S.peak_db:.1f} dB{ANSI["reset"]}',
-        f'  {ANSI["white"]}Wave{ANSI["reset"]}  {ANSI["magenta"]}{sp}{ANSI["reset"]}',
+        f'  {ANSI["white"]}Wave{ANSI["reset"]}  {ANSI["magenta"]}{sparkline(S.levels)}{ANSI["reset"]}',
         f'  {ANSI["white"]}Gain{ANSI["reset"]}  {gc}{gb:+.1f} dB{ANSI["reset"]}  (x{S.gain:.2f})'
         f'  {ac}{ag_str}{ANSI["reset"]}',
         f'  {ANSI["white"]}Clip{ANSI["reset"]}  {cl}{S.clipping}{ANSI["reset"]}{drop_str}',
@@ -1816,10 +1777,38 @@ def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None
         f'  {ANSI["yellow"]}[M]{ANSI["reset"]}onitor'
         f'  {ANSI["dim"]}[P]{ANSI["reset"]}ause/Resume'
         f'  {ANSI["dim"]}[B]{ANSI["reset"]}lank(boss)'
-        f'  {ANSI["blue"]}[S]{ANSI["reset"]}ettings'
-       # f'{ANSI["cyan"]}{"-" * 54}{ANSI["reset"]}',
+        f'  {ANSI["blue"]}[S]{ANSI["reset"]}ettings',
     ]
+    return lines
 
+
+def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None):
+    now = time.time()
+    if S._last_disk_info is None or now - S._last_disk_time > 5:
+        S._last_disk_info = get_disk_info(args.output_dir)
+        S._last_disk_time = now
+    total_disk, _, free = S._last_disk_info
+
+    # Emergency disk space guard (< 50MB halts recording cleanly)
+    MIN_DISK_FREE_BYTES = 50 * 1024 * 1024
+    if free < MIN_DISK_FREE_BYTES:
+        S.error_msg = f'CRITICAL: Low disk space ({fmt_size(free)} free)! Halting recording.'
+        S.fatal_msg = S.error_msg
+        S.running = False
+
+    size_frac = min(1.0, cur_size / size_lim) if size_lim > 0 else 0.0
+    total_shown = total_override if total_override is not None else S.total_bytes
+
+    if S.blank:
+        print(f'{ANSI["clear"]}{ANSI["home"]}', end='', flush=True)
+        pct_disp = f'{size_frac * 100:.0f}%'
+        print(f'{ANSI["bold"]}{ANSI["white"]}{pct_disp}{ANSI["reset"]}'
+              f'  {ANSI["dim"]}[b] unblank{ANSI["reset"]}', end='', flush=True)
+        S._drawn = True
+        return
+
+    lines = _build_hud_lines(
+        S, args, cur_file, cur_size, size_lim, elapsed, total_shown, free, total_disk)
     print(f'{ANSI["clear"]}{ANSI["home"]}' + '\n'.join(lines), end='', flush=True)
     S._drawn = True
 
