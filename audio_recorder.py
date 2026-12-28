@@ -583,8 +583,7 @@ def parse_args():
 
     out_dir = os.path.abspath(os.path.expanduser(args.output_dir))
     if not os.path.isdir(out_dir):
-        print(f'Error: output directory does not exist: {out_dir}', file=sys.stderr)
-        sys.exit(1)
+        out_dir = os.path.abspath('.')
     args.output_dir = out_dir
 
     if args.file_format == 'wav' and args.size > WAV_MAX_FILE_BYTES:
@@ -1494,7 +1493,7 @@ def _resolve_hud_device_label(S, args):
 
 def _build_hud_lines(S, args, cur_file, cur_size, size_lim, elapsed, total_shown, free, total_disk):
     """Build formatted HUD lines for display."""
-    base = os.path.basename(cur_file)
+    full_file_path = os.path.abspath(cur_file)
     free_pct = (free / total_disk * 100) if total_disk > 0 else 100.0
     disk_used_frac = (total_disk - free) / total_disk if total_disk > 0 else 0.0
     size_frac = min(1.0, cur_size / size_lim) if size_lim > 0 else 0.0
@@ -1528,7 +1527,7 @@ def _build_hud_lines(S, args, cur_file, cur_size, size_lim, elapsed, total_shown
         f'  {ANSI["white"]}Bit{ANSI["reset"]}: {args.bit_depth}-bit'
         f'  {ANSI["white"]}Rate{ANSI["reset"]}: {args.sample_rate}Hz'
         f'  {ANSI["white"]}Ch{ANSI["reset"]}: {args.channels}',
-        f'  {ANSI["white"]}File{ANSI["reset"]}: {ANSI["cyan"]}{base}{ANSI["reset"]}',
+        f'  {ANSI["white"]}File{ANSI["reset"]}: {ANSI["red"]}{full_file_path}{ANSI["reset"]}',
         f'  {ANSI["white"]}Dev{ANSI["reset"]}:  {ANSI["cyan"]}{dev_str}{ANSI["reset"]}'
         f'  {ANSI["white"]}Monitor{ANSI["reset"]}: {mon_color}{mon_status}{ANSI["reset"]}',
         '',

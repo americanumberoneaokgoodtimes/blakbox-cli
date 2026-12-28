@@ -1629,3 +1629,21 @@ class TestSettingsAndHudPolish(unittest.TestCase):
         self.assertIn('Audio:', text)
         self.assertIn('System:', text)
         self.assertIn('Shift+B', text)
+
+    def test_hud_displays_full_file_path_in_red(self):
+        st = ar.UIState()
+        args = self._make_args()
+        rel_path = os.path.join('subdir', 'rec_0001.wav')
+        lines = ar._build_hud_lines(
+            st, args, rel_path, 500, 1000, 12.0, 500, 100_000_000, 200_000_000)
+        file_line = next(l for l in lines if 'File' in l)
+        self.assertIn(os.path.abspath(rel_path), file_line)
+        self.assertIn(ar.ANSI['red'], file_line)
+
+    def test_nonexistent_output_dir_falls_back_to_cwd(self):
+        from unittest.mock import patch
+        missing_dir = os.path.join(tempfile.gettempdir(), 'blakbox_definitely_missing_dir_xyz')
+        with patch('sys.argv', ['audio_recorder.py', '--output-dir', missing_dir]), \
+             patch('audio_recorder.load_config', return_value={}):
+            args = ar.parse_args()
+        self.assertEqual(args.output_dir, os.path.abspath('.'))
