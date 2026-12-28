@@ -667,6 +667,35 @@ def prompt_rename(cur_file):
     return new_base
 
 
+def _query_audio_devices(channel_key):
+    """Return [(index, dev_dict)] for devices with positive *channel_key* count."""
+    all_devs = sd.query_devices()
+    return [(i, dev) for i, dev in enumerate(all_devs) if dev[channel_key] > 0]
+
+
+def _resolve_default_device_idx(devices, current_device, default_idx_pos, empty_returns_default):
+    """Resolve the highlighted device index from explicit value or PortAudio default."""
+    curr_idx = None
+    if current_device is not None:
+        try:
+            curr_idx = int(current_device)
+        except (ValueError, TypeError):
+            for i, dev in devices:
+                if str(current_device).lower() in dev['name'].lower():
+                    curr_idx = i
+                    break
+    if curr_idx is None:
+        try:
+            curr_idx = sd.default.device[default_idx_pos]
+        except Exception:
+            curr_idx = None
+
+    valid_indices = {i for i, _ in devices}
+    if empty_returns_default and (curr_idx is None or curr_idx not in valid_indices):
+        curr_idx = devices[0][0]
+    return curr_idx, valid_indices
+
+
 def _prompt_select_audio_device(
     current_device,
     *,
@@ -690,12 +719,8 @@ def _prompt_select_audio_device(
         print()
 
     _print_header()
-    devices = []
     try:
-        all_devs = sd.query_devices()
-        for i, dev in enumerate(all_devs):
-            if dev[channel_key] > 0:
-                devices.append((i, dev))
+        devices = _query_audio_devices(channel_key)
     except Exception as exc:
         print(f'  {ANSI["red"]}Error querying devices: {exc}{ANSI["reset"]}')
         _readline_echo('  Press Enter to continue: ')
@@ -708,24 +733,8 @@ def _prompt_select_audio_device(
         print(f'{ANSI["hide_cursor"]}', end='')
         return cancel_val
 
-    curr_idx = None
-    if current_device is not None:
-        try:
-            curr_idx = int(current_device)
-        except (ValueError, TypeError):
-            for i, dev in devices:
-                if str(current_device).lower() in dev['name'].lower():
-                    curr_idx = i
-                    break
-    if curr_idx is None:
-        try:
-            curr_idx = sd.default.device[default_idx_pos]
-        except Exception:
-            curr_idx = None
-
-    valid_indices = {i for i, _ in devices}
-    if empty_returns_default and (curr_idx is None or curr_idx not in valid_indices):
-        curr_idx = devices[0][0]
+    curr_idx, valid_indices = _resolve_default_device_idx(
+        devices, current_device, default_idx_pos, empty_returns_default)
 
     PAGE_SIZE = 10
     total_devs = len(devices)
@@ -1587,39 +1596,42 @@ def draw_hud(S, args, cur_file, cur_size, size_lim, elapsed, total_override=None
     S._drawn = True
 
 
+def _build_startup_lines(args):
+    """Build formatted startup configuration banner lines."""
+    title = f'BLAKBOX AUDIO RECORDER  v{VERSION}'
+    pad = max(0, 50 - len(title))
+    dur_str = 'unlimited' if args.length <= 0 or args.length >= 999999 else f'{args.length}s'
+    lines = [
+        f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}',
+        f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}{title}{ANSI["reset"]}'
+        f'{" " * pad}{ANSI["cyan"]}|{ANSI["reset"]}',
+        f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}',
+        '',
+        f'  {ANSI["white"]}Format    {ANSI["reset"]}: {ANSI["yellow"]}{args.file_format.upper()}{ANSI["reset"]}',
+        f'  {ANSI["white"]}Size limit{ANSI["reset"]}: {fmt_size(args.size)} per file',
+        f'  {ANSI["white"]}Max files {ANSI["reset"]}: {args.max_recordings}',
+        f'  {ANSI["white"]}Bit depth {ANSI["reset"]}: {args.bit_depth}-bit',
+        f'  {ANSI["white"]}Bit rate  {ANSI["reset"]}: {args.bit_rate} kbps',
+        f'  {ANSI["white"]}Sample rate{ANSI["reset"]}: {args.sample_rate} Hz',
+        f'  {ANSI["white"]}Channels  {ANSI["reset"]}: {args.channels}',
+        f'  {ANSI["white"]}Duration  {ANSI["reset"]}: {dur_str}',
+        f'  {ANSI["white"]}Output dir{ANSI["reset"]}: {ANSI["cyan"]}{args.output_dir}{ANSI["reset"]}',
+        f'  {ANSI["white"]}Base name {ANSI["reset"]}: {ANSI["cyan"]}{args.output}{ANSI["reset"]}',
+        f'  {ANSI["white"]}Auto-gain target{ANSI["reset"]}: {ANSI["yellow"]}{args.auto_gain_target:.1f} dBFS{ANSI["reset"]}',
+        f'  {ANSI["white"]}Auto-gain deadband{ANSI["reset"]}: {ANSI["yellow"]}{args.auto_gain_deadband:.1f} dB{ANSI["reset"]}',
+    ]
+    if args.device is not None:
+        lines.append(
+            f'  {ANSI["white"]}Device    {ANSI["reset"]}: {ANSI["yellow"]}{args.device}{ANSI["reset"]}')
+    lines.append('')
+    lines.append(f'  {ANSI["white"]}Testing audio device...{ANSI["reset"]}')
+    return lines
+
+
 def draw_startup(args):
     while True:
         print(f'{ANSI["clear"]}{ANSI["home"]}', end='')
-        title = f'BLAKBOX AUDIO RECORDER  v{VERSION}'
-        pad = max(0, 50 - len(title))
-        lines = [
-            f'{ANSI["cyan"]}{"=" * 54}{ANSI["reset"]}',
-            f'{ANSI["cyan"]}|{ANSI["reset"]}  {ANSI["bold"]}{title}{ANSI["reset"]}'
-            f'{" " * pad}{ANSI["cyan"]}|{ANSI["reset"]}',
-            f'{ANSI["cyan"]}+{"=" * 52}+{ANSI["reset"]}',
-            '',
-            f'  {ANSI["white"]}Format    {ANSI["reset"]}: {ANSI["yellow"]}{args.file_format.upper()}{ANSI["reset"]}',
-            f'  {ANSI["white"]}Size limit{ANSI["reset"]}: {fmt_size(args.size)} per file',
-            f'  {ANSI["white"]}Max files {ANSI["reset"]}: {args.max_recordings}',
-            f'  {ANSI["white"]}Bit depth {ANSI["reset"]}: {args.bit_depth}-bit',
-            f'  {ANSI["white"]}Bit rate  {ANSI["reset"]}: {args.bit_rate} kbps',
-            f'  {ANSI["white"]}Sample rate{ANSI["reset"]}: {args.sample_rate} Hz',
-            f'  {ANSI["white"]}Channels  {ANSI["reset"]}: {args.channels}',
-            f'  {ANSI["white"]}Duration  {ANSI["reset"]}: '
-            f'{"unlimited" if args.length <= 0 or args.length >= 999999 else str(args.length) + "s"}',
-            f'  {ANSI["white"]}Output dir{ANSI["reset"]}: {ANSI["cyan"]}{args.output_dir}{ANSI["reset"]}',
-            f'  {ANSI["white"]}Base name {ANSI["reset"]}: {ANSI["cyan"]}{args.output}{ANSI["reset"]}',
-            f'  {ANSI["white"]}Auto-gain target{ANSI["reset"]}: {ANSI["yellow"]}{args.auto_gain_target:.1f} dBFS{ANSI["reset"]}',
-            f'  {ANSI["white"]}Auto-gain deadband{ANSI["reset"]}: {ANSI["yellow"]}{args.auto_gain_deadband:.1f} dB{ANSI["reset"]}',
-        ]
-        if args.device is not None:
-            lines.append(
-                f'  {ANSI["white"]}Device    {ANSI["reset"]}: {ANSI["yellow"]}{args.device}{ANSI["reset"]}')
-
-        # Pre-flight device test (FEAT-03)
-        lines.append('')
-        lines.append(f'  {ANSI["white"]}Testing audio device...{ANSI["reset"]}')
-        print('\n'.join(lines))
+        print('\n'.join(_build_startup_lines(args)))
         sys.stdout.flush()
 
         ok, err = test_audio_device(args)

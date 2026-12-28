@@ -157,29 +157,22 @@ class TestFmtTime(unittest.TestCase):
 
 
 class TestPbar(unittest.TestCase):
-    def test_empty(self):
-        result = ar.pbar(0.0)
-        self.assertTrue(all(c == '-' for c in result))
-
-    def test_full(self):
-        result = ar.pbar(1.0)
-        self.assertTrue(all(c == '#' for c in result))
-
-    def test_half(self):
-        result = ar.pbar(0.5, width=10)
-        self.assertEqual(result, '#####-----')
-
-    def test_clamps_above_one(self):
-        result = ar.pbar(2.0, width=10)
-        self.assertEqual(result, '##########')
-
-    def test_clamps_below_zero(self):
-        result = ar.pbar(-1.0, width=10)
-        self.assertEqual(result, '----------')
+    def test_progress_bar_variants(self):
+        cases = [
+            ('empty', 0.0, 26, '-' * 26),
+            ('full', 1.0, 26, '#' * 26),
+            ('half', 0.5, 10, '#####-----'),
+            ('clamp_high', 2.0, 10, '##########'),
+            ('clamp_low', -1.0, 10, '----------'),
+        ]
+        for label, frac, width, expected in cases:
+            with self.subTest(case=label):
+                self.assertEqual(ar.pbar(frac, width=width), expected)
 
     def test_width_respected(self):
         for w in (10, 20, 30):
-            self.assertEqual(len(ar.pbar(0.5, width=w)), w)
+            with self.subTest(width=w):
+                self.assertEqual(len(ar.pbar(0.5, width=w)), w)
 
 
 class TestSparkline(unittest.TestCase):
@@ -216,25 +209,18 @@ class TestRmsDb(unittest.TestCase):
 
 
 class TestApplyGain(unittest.TestCase):
-    def test_unity_gain_no_change(self):
-        data = np.array([100, 200, 300], dtype=np.int16)
-        result = ar.apply_gain(data, 1.0)
-        np.testing.assert_array_equal(result, data)
-
-    def test_gain_doubles_values(self):
-        data = np.array([100, 200], dtype=np.int16)
-        result = ar.apply_gain(data, 2.0)
-        np.testing.assert_array_equal(result, np.array([200, 400], dtype=np.int16))
-
-    def test_gain_clips_at_max(self):
-        data = np.array([20000], dtype=np.int16)
-        result = ar.apply_gain(data, 3.0)
-        self.assertEqual(result[0], np.iinfo(np.int16).max)
-
-    def test_gain_clips_at_min(self):
-        data = np.array([-20000], dtype=np.int16)
-        result = ar.apply_gain(data, 3.0)
-        self.assertEqual(result[0], np.iinfo(np.int16).min)
+    def test_gain_scaling_and_clipping(self):
+        cases = [
+            ('unity', [100, 200, 300], 1.0, [100, 200, 300]),
+            ('double', [100, 200], 2.0, [200, 400]),
+            ('clip_max', [20000], 3.0, [np.iinfo(np.int16).max]),
+            ('clip_min', [-20000], 3.0, [np.iinfo(np.int16).min]),
+        ]
+        for label, src, gain, expected in cases:
+            with self.subTest(case=label):
+                data = np.array(src, dtype=np.int16)
+                result = ar.apply_gain(data, gain)
+                np.testing.assert_array_equal(result, np.array(expected, dtype=np.int16))
 
     def test_output_dtype_preserved(self):
         data = np.array([100, 200], dtype=np.int32)
@@ -248,20 +234,16 @@ class TestPackInt24(unittest.TestCase):
         result = ar.pack_int24(data)
         self.assertEqual(len(result), 12)  # 4 samples × 3 bytes
 
-    def test_zero_encodes_to_three_zero_bytes(self):
-        data = np.array([0], dtype=np.int32)
-        result = ar.pack_int24(data)
-        self.assertEqual(result, b'\x00\x00\x00')
-
-    def test_value_1_encodes_correctly(self):
-        data = np.array([1], dtype=np.int32)
-        result = ar.pack_int24(data)
-        self.assertEqual(result, b'\x01\x00\x00')
-
-    def test_value_256_encodes_correctly(self):
-        data = np.array([256], dtype=np.int32)
-        result = ar.pack_int24(data)
-        self.assertEqual(result, b'\x00\x01\x00')
+    def test_known_encodings(self):
+        cases = [
+            (0, b'\x00\x00\x00'),
+            (1, b'\x01\x00\x00'),
+            (256, b'\x00\x01\x00'),
+        ]
+        for val, expected in cases:
+            with self.subTest(val=val):
+                result = ar.pack_int24(np.array([val], dtype=np.int32))
+                self.assertEqual(result, expected)
 
     def test_roundtrip_bytes_count(self):
         n = 100
