@@ -1583,3 +1583,67 @@ class TestDeviceSwitchFinalizesFile(unittest.TestCase):
             sink.on_rotate(st)
             sink.on_rotate(st)
         self.assertEqual(st.total_bytes, 1000)
+
+
+class TestSettingsAndHudPolish(unittest.TestCase):
+    """Tests for prompt_settings and grouped HUD footer."""
+
+    def _make_args(self):
+        class Args:
+            auto_gain_target = -40.0
+            auto_gain_deadband = 2.0
+            bit_rate = 320
+            size = 1_000_000_000
+            max_recordings = 4
+            file_format = 'wav'
+            bit_depth = 24
+            sample_rate = 48000
+            channels = 2
+            device = None
+        return Args()
+
+    def test_prompt_settings_enter_without_edits_returns_none(self):
+        from unittest.mock import patch
+        args = self._make_args()
+        with patch('audio_recorder._readline_echo', return_value=''), \
+             patch('sys.stdout', new=open(os.devnull, 'w')):
+            res = ar.prompt_settings(args)
+        self.assertIsNone(res)
+
+    def test_prompt_settings_edit_and_enter_returns_changes(self):
+        from unittest.mock import patch
+        args = self._make_args()
+        responses = iter(['1', '-32.5', ''])
+        with patch('audio_recorder._readline_echo', side_effect=responses), \
+             patch('sys.stdout', new=open(os.devnull, 'w')):
+            res = ar.prompt_settings(args)
+        self.assertEqual(res, {'auto_gain_target': -32.5})
+        self.assertEqual(args.auto_gain_target, -32.5)
+
+    def test_prompt_settings_save_persists_to_config(self):
+        from unittest.mock import patch
+        args = self._make_args()
+        responses = iter(['4', '500MB', 's'])
+        saved = {}
+        def fake_save(cfg):
+            saved.update(cfg)
+        with patch('audio_recorder._readline_echo', side_effect=responses), \
+             patch('audio_recorder.load_config', return_value={}), \
+             patch('audio_recorder.save_config', side_effect=fake_save), \
+             patch('time.sleep'), \
+             patch('sys.stdout', new=open(os.devnull, 'w')):
+            res = ar.prompt_settings(args)
+        self.assertEqual(res, {'size': 500_000_000})
+        self.assertEqual(args.size, 500_000_000)
+        self.assertEqual(saved, {'size': 500_000_000})
+
+    def test_hud_lines_show_grouped_controls_and_shift_b_hint(self):
+        st = ar.UIState()
+        args = self._make_args()
+        lines = ar._build_hud_lines(
+            st, args, 'rec_0001.wav', 500, 1000, 12.0, 500, 100_000_000, 200_000_000)
+        text = '\n'.join(lines)
+        self.assertIn('Session:', text)
+        self.assertIn('Audio:', text)
+        self.assertIn('System:', text)
+        self.assertIn('Shift+B', text)

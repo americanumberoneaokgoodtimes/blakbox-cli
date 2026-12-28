@@ -96,7 +96,9 @@ jobs:
         shell: python
         run: |
           import os, re, sys
-          src = open('audio_recorder.py', encoding='utf-8').read()
+          from pathlib import Path
+          constants = Path('blakbox_core/constants.py')
+          src = constants.read_text(encoding='utf-8') if constants.exists() else Path('audio_recorder.py').read_text(encoding='utf-8')
           version = re.search(r"^VERSION = '([^']+)'", src, re.M).group(1)
           tag = os.environ['GITHUB_REF_NAME']
           if tag != f'v{version}':

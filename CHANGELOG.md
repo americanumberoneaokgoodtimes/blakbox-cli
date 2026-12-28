@@ -12,6 +12,9 @@
 - Deduplicated `_touch` helpers in [tests/test_audio_recorder.py](tests/test_audio_recorder.py) via `_touch_file`.
 
 ### Fixes & Hygiene
+- Fixed [.github/workflows/build.yml](.github/workflows/build.yml) tag version check to read `VERSION` from `blakbox_core/constants.py`.
+- Added unit tests for `prompt_settings` and grouped HUD controls in [tests/test_audio_recorder.py](tests/test_audio_recorder.py).
+- Grouped HUD controls (`Session`, `Audio`, `System`), clarified `[Shift+B] Boss` hint, and returned session edits on `Enter` in `prompt_settings`.
 - Fixed transcription/translation glob patterns in [.gitignore](.gitignore) (`* (transcribed on *).txt`, `* (translated on *).txt`).
 - Removed duplicate `numpy` entry in [requirements.txt](requirements.txt).
 - Updated [README.md](README.md) defaults, keyboard controls (`S`), auto-gain flags, and XDG config path; added [STATE.md](STATE.md) and [SPECS.md](SPECS.md).
