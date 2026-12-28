@@ -390,33 +390,38 @@ def _apply_config_and_validate(args, cli_provided):
     except (ValueError, TypeError):
         args.auto_gain_deadband = DEFAULT_AUTO_GAIN_DEADBAND
 
-    # Save CLI-provided args to config (they become new defaults)
-    if cli_provided:
-        config_to_save = {}
-        save_key_map = {
-            'file_format': 'format',
-            'max_recordings': 'max_recordings',
-            'bit_rate': 'bit_rate',
-            'bit_depth': 'bit_depth',
-            'sample_rate': 'sample_rate',
-            'channels': 'channels',
-            'length': 'length',
-            'auto_gain_target': 'auto_gain_target',
-            'auto_gain_deadband': 'auto_gain_deadband',
-            'output_dir': 'output_dir',
-            'device': 'device',
-            'monitor_device': 'monitor_device',
-        }
-        for cli_key, config_key in save_key_map.items():
-            if cli_key in cli_provided and hasattr(args, cli_key):
-                val = getattr(args, cli_key)
-                if cli_key in ('device', 'monitor_device') and val is None:
-                    val = ''
-                config_to_save[config_key] = val
-        if config_to_save:
-            existing_config = load_config()
-            existing_config.update(config_to_save)
-            save_config(existing_config)
+    _persist_cli_config_overrides(args, cli_provided)
+
+
+def _persist_cli_config_overrides(args, cli_provided):
+    """Persist CLI-provided argument overrides to the config file."""
+    if not cli_provided:
+        return
+    save_key_map = {
+        'file_format': 'format',
+        'max_recordings': 'max_recordings',
+        'bit_rate': 'bit_rate',
+        'bit_depth': 'bit_depth',
+        'sample_rate': 'sample_rate',
+        'channels': 'channels',
+        'length': 'length',
+        'auto_gain_target': 'auto_gain_target',
+        'auto_gain_deadband': 'auto_gain_deadband',
+        'output_dir': 'output_dir',
+        'device': 'device',
+        'monitor_device': 'monitor_device',
+    }
+    config_to_save = {}
+    for cli_key, config_key in save_key_map.items():
+        if cli_key in cli_provided and hasattr(args, cli_key):
+            val = getattr(args, cli_key)
+            if cli_key in ('device', 'monitor_device') and val is None:
+                val = ''
+            config_to_save[config_key] = val
+    if config_to_save:
+        existing_config = load_config()
+        existing_config.update(config_to_save)
+        save_config(existing_config)
 
 
 def _print_input_devices_and_exit():
