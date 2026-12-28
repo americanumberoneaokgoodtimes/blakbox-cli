@@ -1,0 +1,20 @@
+architecture:
+  layers:
+    constants:
+      paths: ["blakbox_core/constants.py"]
+      allow: []
+    dsp:
+      paths: ["blakbox_core/dsp.py"]
+      allow: ["constants"]
+    storage:
+      paths: ["blakbox_core/storage.py"]
+      allow: []
+    sinks:
+      paths: ["blakbox_core/sinks.py"]
+      allow: ["constants", "dsp"]
+    app:
+      paths: ["audio_recorder.py", "build.py"]
+      allow: ["constants", "dsp", "storage", "sinks"]
+    tests:
+      paths: ["tests/**"]
+      allow: ["app", "constants", "dsp", "storage", "sinks"]
