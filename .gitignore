@@ -19,3 +19,8 @@ dist/
 *.exe
 # Agent session transcripts
 *-comprehensive-audit-*.txt
+
+# Large archives and local-only agent state
+*.7z
+.claude/settings.local.json
+.remember/
